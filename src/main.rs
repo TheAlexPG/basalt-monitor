@@ -20,6 +20,7 @@ use tauri::{
 use tauri::image::Image;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const CREATE_NEW_CONSOLE: u32 = 0x00000010;
 
 const ICON_OK: &[u8] = include_bytes!("../icons/icon_ok.png");
 const ICON_WARN: &[u8] = include_bytes!("../icons/icon_warn.png");
@@ -221,21 +222,28 @@ fn toggle_window(app: &AppHandle) {
     }
 }
 
-fn run_bat(base: &Path, title: Option<&str>, bat: &str, hidden: bool) -> Result<(), String> {
+fn run_bat(base: &Path, _title: Option<&str>, bat: &str, hidden: bool) -> Result<(), String> {
     let mut cmd = std::process::Command::new("cmd");
     cmd.current_dir(base);
+    // Visible launches must NOT go through `start "Title" bat`: Rust's arg quoting
+    // escapes the manual quotes to `\"`, and cmd's `start` does not treat backslash
+    // as an escape — it mis-parses the title and tries to run a fragment of it as the
+    // program, so the launch fails with a non-zero exit code. Instead give cmd its own
+    // console (CREATE_NEW_CONSOLE); each .bat sets its own window title via `title`.
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(if hidden { CREATE_NO_WINDOW } else { CREATE_NEW_CONSOLE });
     if hidden {
         cmd.args(["/c", bat, "<nul"]);
+        let out = cmd.output().map_err(|e| format!("cmd: {e}"))?;
+        let code = out.status.code().unwrap_or(-1);
+        // 128 = taskkill "process not found" — fine for stop
+        if !out.status.success() && code != 128 {
+            return Err(format!("{bat} exited with code {code}"));
+        }
     } else {
-        let title = title.unwrap_or("Basalt");
-        cmd.args(["/c", "start", &format!("\"{title}\""), bat]);
-    }
-    let out = cmd.output().map_err(|e| format!("cmd: {e}"))?;
-    let code = out.status.code().unwrap_or(-1);
-    if !out.status.success() && !(hidden && code == 128) {
-        return Err(format!("{bat} exited with code {code}"));
+        // Do not wait: the window lives on while the server/bat runs (pause).
+        cmd.args(["/c", bat]);
+        cmd.spawn().map_err(|e| format!("cmd: {e}"))?;
     }
     Ok(())
 }
@@ -581,9 +589,11 @@ fn copy_text(text: String) -> Result<(), String> {
 fn install_opencode() -> Result<String, String> {
     if has_cmd("node") && has_cmd("npm") {
         let mut c = std::process::Command::new("cmd");
-        c.args(["/c", "start", "\"OpenCode Install\"", "cmd", "/k", "npm i -g @opencode/cli@latest"]);
+        // no `start "Title"`: Rust escapes the quotes and cmd mis-parses it (see run_bat).
+        // /k keeps the window open after npm finishes so the user can read the result.
+        c.args(["/k", "npm i -g @opencode/cli@latest"]);
         #[cfg(windows)]
-        c.creation_flags(CREATE_NO_WINDOW);
+        c.creation_flags(CREATE_NEW_CONSOLE);
         c.spawn().map_err(|e| e.to_string())?;
         Ok("npm".to_string())
     } else {
