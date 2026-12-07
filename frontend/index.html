@@ -42,6 +42,59 @@
     <span id="loadText">LOADING…</span>
   </div>
 
+  <!-- ===== onboarding (shown when Basalt is not found) ===== -->
+  <div class="onboard" id="onboard" style="display:none">
+    <div class="ob-inner">
+      <div class="ob-head">
+        <svg class="ob-logo" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M16.6 6 L14.3 9.98 L9.7 9.98 L7.4 6 L9.7 2.02 L14.3 2.02 Z" fill="var(--accent)"/>
+          <path d="M11.2 14.8 L9.1 18.44 L4.9 18.44 L2.8 14.8 L4.9 11.16 L9.1 11.16 Z" fill="var(--accent2)"/>
+          <path d="M21.2 14.8 L19.1 18.44 L14.9 18.44 L12.8 14.8 L14.9 11.16 L19.1 11.16 Z" fill="var(--muted)"/>
+        </svg>
+        <div>
+          <div class="ob-title">BASALT SETUP</div>
+          <div class="ob-sub" id="obSub">Basalt not found on this system</div>
+        </div>
+        <button class="wbtn" id="obRefresh" title="Re-scan" style="margin-left:auto">⟳</button>
+      </div>
+
+      <div class="ob-checks" id="obChecks"></div>
+
+      <div class="ob-sec">
+        <div class="ob-h">I already have Basalt</div>
+        <div class="ob-row">
+          <input class="ob-in" id="obPath" placeholder="C:\path\to\basalt folder" spellcheck="false">
+          <button class="btn" id="obPointBtn">Connect</button>
+        </div>
+        <div class="ob-msg" id="obPointMsg"></div>
+      </div>
+
+      <div class="ob-sec">
+        <div class="ob-h">Or install Basalt + a model</div>
+        <div class="ob-row">
+          <select class="ob-in" id="obModel"></select>
+        </div>
+        <div class="ob-row">
+          <input class="ob-in" id="obDir" placeholder="install folder" spellcheck="false">
+        </div>
+        <div class="ob-size" id="obSize"></div>
+        <button class="btn go ob-wide" id="obInstall">⬇ Download &amp; Install</button>
+      </div>
+
+      <div class="ob-prog" id="obProgress" style="display:none">
+        <div class="ob-stage" id="obStage">Working…</div>
+        <div class="track"><div class="fill" id="obFill" style="width:0%"></div></div>
+        <div class="ob-stats" id="obStats"></div>
+        <button class="btn danger ob-wide" id="obCancel">✕ Cancel</button>
+      </div>
+
+      <div class="ob-err" id="obError" style="display:none"></div>
+      <div class="ob-foot">
+        <span>Blackwell GPU (RTX 50xx) + CUDA 13 required · models from Hugging Face</span>
+      </div>
+    </div>
+  </div>
+
   <div class="launch">
     <div class="lbtn" id="lStart" title="Opens the server window (start_basalt.bat)">
       <span class="ic">▶</span><span class="t">Start Basalt</span><span class="f">start_basalt.bat</span>

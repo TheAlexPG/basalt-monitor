@@ -1,13 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod installer;
+
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIcon, TrayIconEvent},
@@ -15,34 +19,182 @@ use tauri::{
 };
 use tauri::image::Image;
 
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
 const ICON_OK: &[u8] = include_bytes!("../icons/icon_ok.png");
 const ICON_WARN: &[u8] = include_bytes!("../icons/icon_warn.png");
 const ICON_BAD: &[u8] = include_bytes!("../icons/icon_bad.png");
 
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-struct Shared {
-    base_dir: PathBuf,
-    tray: Mutex<Option<TrayIcon>>,
-    snapshot: Mutex<Option<Value>>,
+// ============================ models ============================
+#[derive(Clone, Serialize)]
+pub struct ModelInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub repo: &'static str,
+    pub file: &'static str,
+    pub size: u64,
+    pub ctx: u64,
+    pub note: &'static str,
 }
 
-/// Find the folder with the bat files / basalt_config.json: next to the exe,
-/// walking up a few levels (dev builds live deeper), then the known install path.
-fn find_base() -> PathBuf {
-    let mut dir = std::env::current_exe()
+pub const MODELS: &[ModelInfo] = &[
+    ModelInfo { id: "qwen4-35b",     name: "Qwen4-35B-A3B",        repo: "jesdga/Qwen4-35B-A3B-Basalt",                 file: "Qwen4-35B-A3B-NVFP4.basalt",            size: 34_384_266_513,  ctx: 1_048_576, note: "recommended · 1M ctx" },
+    ModelInfo { id: "qwen38-27b",    name: "Qwen3.8-27B",          repo: "jesdga/Qwen3.8-27B-Basalt",                   file: "Qwen3.8-27B-QUASAR-NVFP4.basalt",      size: 21_149_505_930,  ctx: 262_144,   note: "262K ctx" },
+    ModelInfo { id: "qwen36-35b",    name: "Qwen3.6-35B-A3B",      repo: "jesdga/Qwen3.6-35B-A3B-Basalt",               file: "Qwen3.6-35B-A3B-NVFP4.basalt",         size: 22_642_604_981,  ctx: 262_144,   note: "262K ctx" },
+    ModelInfo { id: "inkling2-mini", name: "Inkling 2 Mini",       repo: "jesdga/Inkling-2-Mini-Basalt",                file: "Inkling-2-Mini-NVFP4-MX8.basalt",     size: 19_606_374_189,  ctx: 1_048_576, note: "1M ctx" },
+    ModelInfo { id: "gemma4-26b",    name: "Gemma 4 26B A4B",      repo: "jesdga/Gemma-4-Basalt",                       file: "Gemma-4-26B-A4B-it-NVFP4-F8.basalt", size: 18_425_226_881, ctx: 262_144,   note: "262K ctx" },
+    ModelInfo { id: "gemma4-31b",    name: "Gemma 4 31B",          repo: "jesdga/Gemma-4-Basalt",                       file: "Gemma-4-31B-it-NVFP4-F8.basalt",     size: 26_128_119_876,  ctx: 262_144,   note: "262K ctx" },
+    ModelInfo { id: "gemma4-12b",    name: "Gemma 4 12B",          repo: "jesdga/Gemma-4-Basalt",                       file: "Gemma-4-12B-it-F8.basalt",          size: 14_386_134_288,  ctx: 262_144,   note: "262K ctx" },
+    ModelInfo { id: "flash-next",    name: "Qwen3.8-Flash-Next",   repo: "jesdga/Qwen3.8-Flash-Next-Basalt",            file: "Qwen3.8-FN-NVFP4-DQ6_K.basalt",      size: 131_681_979_197, ctx: 262_144,   note: "LARGE · 262K ctx" },
+    ModelInfo { id: "hy4-flash",     name: "Hy4-flash",            repo: "jesdga/Hy4-flash-Basalt",                     file: "Hy4-flash-NVFP4.basalt",              size: 158_746_168_309, ctx: 1_048_576, note: "LARGE · 1M ctx" },
+    ModelInfo { id: "ernie55",       name: "ERNIE-5.5-Flash",      repo: "florian862-art/ERNIE-5.5-Flash-Preview-Basalt", file: "ERNIE-5.5-Flash-Preview-MXFP4.basalt", size: 166_719_235_602, ctx: 1_048_576, note: "LARGE · 1M ctx" },
+    ModelInfo { id: "deepseek41",    name: "DeepSeek-V4.1-Flash",  repo: "jesdga/DeepSeek-V4.1-Flash-1017-Basalt",      file: "DeepSeek-V4.1-Flash-1017-NVFP4.basalt", size: 428_417_220_228, ctx: 1_048_576, note: "HUGE · 1M ctx" },
+];
+
+// ============================ settings ============================
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Settings {
+    #[serde(default)]
+    pub basalt_dir: Option<String>,
+}
+
+fn settings_path() -> PathBuf {
+    let base = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    base.join("basalt-monitor").join("settings.json")
+}
+
+fn load_settings() -> Settings {
+    std::fs::read_to_string(settings_path())
         .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    for _ in 0..5 {
-        if dir.join("start_basalt.bat").exists() || dir.join("basalt_config.json").exists() {
-            return dir;
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_settings(app: AppHandle) {
+    let st = app.state::<Shared>();
+    let res = st.settings.lock();
+    if let Ok(g) = res {
+        if let Some(p) = settings_path().parent() {
+            let _ = std::fs::create_dir_all(p);
         }
-        if !dir.pop() {
-            break;
+        let _ = std::fs::write(settings_path(), serde_json::to_string_pretty(&*g).unwrap_or_default());
+    }
+}
+
+// ============================ shared state ============================
+#[derive(Clone, Serialize, Default)]
+pub struct InstallProgress {
+    pub active: bool,
+    pub stage: String,
+    pub msg: String,
+    pub downloaded: u64,
+    pub total: u64,
+    pub speed: f64,
+    pub eta: u64,
+    pub error: Option<String>,
+}
+
+pub struct Shared {
+    pub(crate) tray: Mutex<Option<TrayIcon>>,
+    pub(crate) snapshot: Mutex<Option<Value>>,
+    pub(crate) settings: Mutex<Settings>,
+    pub(crate) basalt_dir: Mutex<Option<PathBuf>>,
+    pub(crate) install: Mutex<InstallProgress>,
+    pub(crate) cancel: Arc<AtomicBool>,
+}
+
+// ============================ detection ============================
+fn has_basalt_exe(dir: &Path) -> bool {
+    if dir.join("bin").join("basalt.exe").exists() {
+        return true;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                && e.file_name().to_string_lossy().starts_with("basalt-v")
+                && e.path().join("bin").join("basalt.exe").exists()
+            {
+                return true;
+            }
         }
     }
-    PathBuf::from(r"F:\ai\basalt")
+    false
+}
+
+fn check_basalt_contents(dir: &Path) -> (bool, bool, bool) {
+    (
+        has_basalt_exe(dir),
+        dir.join("basalt_config.json").exists(),
+        dir.join("start_basalt.bat").exists() && dir.join("stop_basalt.bat").exists(),
+    )
+}
+
+fn detect_basalt_dir(settings: &Settings) -> Option<PathBuf> {
+    if let Some(d) = &settings.basalt_dir {
+        let p = PathBuf::from(d);
+        if p.exists() && has_basalt_exe(&p) {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(mut dir) = exe.parent().map(|p| p.to_path_buf()) {
+            for _ in 0..5 {
+                if has_basalt_exe(&dir) || dir.join("basalt_config.json").exists() {
+                    return Some(dir);
+                }
+                if !dir.pop() {
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn check_disk_free(path: &Path) -> Option<u64> {
+    let s = path.to_string_lossy().to_string();
+    let drive = if s.len() >= 2 && s.as_bytes()[1] == b':' {
+        format!("{}:\\", &s[0..1])
+    } else {
+        "C:\\".to_string()
+    };
+    let mut c = std::process::Command::new("powershell");
+    c.args([
+        "-NoProfile",
+        "-Command",
+        &format!("(New-Object System.IO.DriveInfo('{}')).AvailableFreeSpace", drive),
+    ]);
+    #[cfg(windows)]
+    c.creation_flags(CREATE_NO_WINDOW);
+    let out = c.output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+fn check_gpu() -> (Option<String>, bool) {
+    let mut c = std::process::Command::new("nvidia-smi");
+    c.args(["--query-gpu=name,compute_cap", "--format=csv,noheader"]);
+    #[cfg(windows)]
+    c.creation_flags(CREATE_NO_WINDOW);
+    match c.output() {
+        Ok(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout).to_string();
+            let first = s.lines().next().unwrap_or("").trim().to_string();
+            let mut it = first.split(',');
+            let name = it.next().unwrap_or("").trim().to_string();
+            let cap = it.next().unwrap_or("").trim().to_string();
+            let blackwell = cap.starts_with("12.") || name.to_uppercase().contains("RTX 50");
+            (if name.is_empty() { None } else { Some(name) }, blackwell)
+        }
+        _ => (None, false),
+    }
+}
+
+fn has_cmd(cmd: &str) -> bool {
+    let mut c = std::process::Command::new("where");
+    c.arg(cmd);
+    #[cfg(windows)]
+    c.creation_flags(CREATE_NO_WINDOW);
+    c.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
 fn read_server(base: &Path) -> (String, u16) {
@@ -50,20 +202,14 @@ fn read_server(base: &Path) -> (String, u16) {
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .map(|v| {
-            let host = v
-                .pointer("/server/host")
-                .and_then(|x| x.as_str())
-                .unwrap_or("127.0.0.1")
-                .to_string();
-            let port = v
-                .pointer("/server/port")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(8080) as u16;
+            let host = v.pointer("/server/host").and_then(|x| x.as_str()).unwrap_or("127.0.0.1").to_string();
+            let port = v.pointer("/server/port").and_then(|x| x.as_u64()).unwrap_or(8080) as u16;
             (host, port)
         })
         .unwrap_or_else(|| ("127.0.0.1".to_string(), 8080))
 }
 
+// ============================ window / tray helpers ============================
 fn toggle_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         if w.is_visible().unwrap_or(false) {
@@ -75,13 +221,12 @@ fn toggle_window(app: &AppHandle) {
     }
 }
 
-/// Run one of the bat files. `hidden` = no console window at all (stop),
-/// otherwise `start "Title" bat` opens its own visible window.
 fn run_bat(base: &Path, title: Option<&str>, bat: &str, hidden: bool) -> Result<(), String> {
     let mut cmd = std::process::Command::new("cmd");
-    cmd.current_dir(base).creation_flags(CREATE_NO_WINDOW);
+    cmd.current_dir(base);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     if hidden {
-        // `<nul` makes the bat's trailing `pause` return immediately, no window
         cmd.args(["/c", bat, "<nul"]);
     } else {
         let title = title.unwrap_or("Basalt");
@@ -90,7 +235,6 @@ fn run_bat(base: &Path, title: Option<&str>, bat: &str, hidden: bool) -> Result<
     let out = cmd.output().map_err(|e| format!("cmd: {e}"))?;
     let code = out.status.code().unwrap_or(-1);
     if !out.status.success() && !(hidden && code == 128) {
-        // 128 from taskkill = nothing to kill, that is fine for a hidden stop
         return Err(format!("{bat} exited with code {code}"));
     }
     Ok(())
@@ -100,79 +244,6 @@ fn do_stop(base: PathBuf) {
     tauri::async_runtime::spawn_blocking(move || {
         let _ = run_bat(&base, None, "stop_basalt.bat", true);
     });
-}
-
-#[tauri::command]
-fn launch_bat(state: tauri::State<'_, Shared>, which: String) -> Result<String, String> {
-    let base = state.base_dir.clone();
-    let (title, bat, hidden) = match which.as_str() {
-        "start" => (Some("Basalt"), "start_basalt.bat", false),
-        "stop" => (None, "stop_basalt.bat", true),
-        "bench" => (Some("Bench"), "run_bench.bat", false),
-        "opencode" => (Some("OpenCode"), "opencode_basalt.bat", false),
-        other => return Err(format!("unknown launcher: {other}")),
-    };
-    run_bat(&base, title, bat, hidden)?;
-    Ok(bat.to_string())
-}
-
-#[tauri::command]
-fn hide_window(app: AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
-    }
-}
-
-#[tauri::command]
-fn exit_app(app: AppHandle) {
-    app.exit(0);
-}
-
-#[tauri::command]
-fn get_state(app: AppHandle) -> Value {
-    let st = app.state::<Shared>();
-    let out = match st.snapshot.lock() {
-        Ok(g) => g.clone().unwrap_or_else(|| serde_json::json!({ "status": "connecting" })),
-        Err(_) => serde_json::json!({ "status": "connecting" }),
-    };
-    out
-}
-
-#[tauri::command]
-fn start_window_drag(app: AppHandle) -> Result<(), String> {
-    match app.get_webview_window("main") {
-        Some(w) => w.start_dragging().map_err(|e| e.to_string()),
-        None => Err("window not found".into()),
-    }
-}
-
-fn derive_status(metrics: Option<&Value>, health: Option<&Value>) -> &'static str {
-    let m = match metrics {
-        Some(v) => v,
-        None => return "off",
-    };
-    if let Some(h) = health {
-        if h.get("loading").and_then(|x| x.as_bool()).unwrap_or(false) {
-            return "load";
-        }
-    }
-    if m.get("load").is_some()
-        || m.pointer("/startup/state").and_then(|x| x.as_str()) == Some("loading")
-    {
-        return "load";
-    }
-    let running = m.pointer("/engine/running").and_then(|x| x.as_i64()).unwrap_or(0);
-    let active = m
-        .pointer("/live/slots/active")
-        .and_then(|x| x.as_i64())
-        .unwrap_or(0);
-    let queued = m.pointer("/live/queued").and_then(|x| x.as_i64()).unwrap_or(0);
-    let state = m.pointer("/live/state").and_then(|x| x.as_str()).unwrap_or("idle");
-    if running > 0 || active > 0 || queued > 0 || state != "idle" {
-        "gen"
-    } else {
-        "idle"
-    }
 }
 
 fn update_tray(app: &AppHandle, status: &str) {
@@ -200,10 +271,34 @@ fn update_tray(app: &AppHandle, status: &str) {
     let _ = tray.set_tooltip(Some(tip));
 }
 
+fn derive_status(metrics: Option<&Value>, health: Option<&Value>) -> &'static str {
+    let m = match metrics {
+        Some(v) => v,
+        None => return "off",
+    };
+    if let Some(h) = health {
+        if h.get("loading").and_then(|x| x.as_bool()).unwrap_or(false) {
+            return "load";
+        }
+    }
+    if m.get("load").is_some()
+        || m.pointer("/startup/state").and_then(|x| x.as_str()) == Some("loading")
+    {
+        return "load";
+    }
+    let running = m.pointer("/engine/running").and_then(|x| x.as_i64()).unwrap_or(0);
+    let active = m.pointer("/live/slots/active").and_then(|x| x.as_i64()).unwrap_or(0);
+    let queued = m.pointer("/live/queued").and_then(|x| x.as_i64()).unwrap_or(0);
+    let state = m.pointer("/live/state").and_then(|x| x.as_str()).unwrap_or("idle");
+    if running > 0 || active > 0 || queued > 0 || state != "idle" {
+        "gen"
+    } else {
+        "idle"
+    }
+}
+
 fn spawn_monitor(app: AppHandle) {
-    let base = app.state::<Shared>().base_dir.clone();
     tauri::async_runtime::spawn(async move {
-        let (host, port) = read_server(&base);
         let client = match reqwest::Client::builder()
             .timeout(Duration::from_millis(1500))
             .connect_timeout(Duration::from_millis(800))
@@ -215,11 +310,17 @@ fn spawn_monitor(app: AppHandle) {
                 return;
             }
         };
-        let metrics_url = format!("http://{host}:{port}/metrics");
-        let health_url = format!("http://{host}:{port}/health");
         let mut last_status = String::from("connecting");
         update_tray(&app, "connecting");
         loop {
+            let bd = app.state::<Shared>().basalt_dir.lock().ok().and_then(|g| g.clone());
+            let (host, port) = match &bd {
+                Some(d) => read_server(d),
+                None => ("127.0.0.1".to_string(), 8080u16),
+            };
+            let metrics_url = format!("http://{host}:{port}/metrics");
+            let health_url = format!("http://{host}:{port}/health");
+
             let mres = client.get(&metrics_url).send().await;
             let mut metrics: Option<Value> = None;
             if let Ok(r) = mres {
@@ -239,7 +340,7 @@ fn spawn_monitor(app: AppHandle) {
                 last_status = status.to_string();
                 update_tray(&app, status);
             }
-            let payload = serde_json::json!({
+            let payload = json!({
                 "status": status,
                 "data": metrics,
                 "health": health,
@@ -254,16 +355,184 @@ fn spawn_monitor(app: AppHandle) {
     });
 }
 
+// ============================ commands ============================
+#[tauri::command]
+fn get_state(app: AppHandle) -> Value {
+    let st = app.state::<Shared>();
+    let mut out = {
+        let g = st.snapshot.lock();
+        match g {
+            Ok(o) => o.clone().unwrap_or_else(|| json!({ "status": "connecting" })),
+            Err(_) => json!({ "status": "connecting" }),
+        }
+    };
+    if let Some(obj) = out.as_object_mut() {
+        let bd = st.basalt_dir.lock().ok().and_then(|g| g.as_ref().map(|p| p.to_string_lossy().to_string()));
+        obj.insert("basalt_dir".into(), bd.map(Value::String).unwrap_or(Value::Null));
+        let inst = st.install.lock().ok().and_then(|g| serde_json::to_value(&*g).ok());
+        obj.insert("install".into(), inst.unwrap_or_else(|| serde_json::to_value(InstallProgress::default()).unwrap()));
+    }
+    out
+}
+
+#[tauri::command]
+fn get_setup(state: tauri::State<'_, Shared>) -> Value {
+    let bd = state.basalt_dir.lock().ok().and_then(|g| g.clone());
+    let (has_exe, has_config, has_bats) = bd.as_ref().map(|d| check_basalt_contents(d)).unwrap_or((false, false, false));
+    let (gpu_name, gpu_blackwell) = check_gpu();
+    let probe = bd.clone().or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
+    let disk_free = probe.as_ref().and_then(|d| check_disk_free(d));
+    let opencode = has_cmd("opencode");
+    let node = has_cmd("node") && has_cmd("npm");
+    let default_dir = std::env::var_os("USERPROFILE")
+        .map(|u| PathBuf::from(u).join("Basalt").to_string_lossy().to_string());
+    json!({
+        "basalt_dir": bd.as_ref().map(|p| p.to_string_lossy().to_string()),
+        "basalt_found": bd.is_some(),
+        "has_exe": has_exe, "has_config": has_config, "has_bats": has_bats,
+        "gpu_name": gpu_name, "gpu_blackwell": gpu_blackwell,
+        "disk_free": disk_free,
+        "opencode_found": opencode, "node_found": node,
+        "default_dir": default_dir,
+    })
+}
+
+#[tauri::command]
+fn get_models() -> Value {
+    serde_json::to_value(MODELS).unwrap_or_else(|_| json!([]))
+}
+
+#[tauri::command]
+fn point_to_dir(app: AppHandle, state: tauri::State<'_, Shared>, path: String) -> Result<Value, String> {
+    let dir = PathBuf::from(&path);
+    if !dir.exists() {
+        return Err("folder does not exist".to_string());
+    }
+    if !has_basalt_exe(&dir) {
+        return Err("no basalt.exe found there (expected bin\\basalt.exe or basalt-v*\\bin\\basalt.exe)".to_string());
+    }
+    let (_, has_config, has_bats) = check_basalt_contents(&dir);
+    let mut bats_generated = false;
+    if !has_bats {
+        if let Some(folder) = installer::find_basalt_folder_name(&dir) {
+            installer::generate_bats_pub(&dir, &folder, "127.0.0.1", 8080, "Basalt")?;
+            bats_generated = true;
+        }
+    }
+    {
+        if let Ok(mut s) = state.settings.lock() {
+            s.basalt_dir = Some(dir.to_string_lossy().to_string());
+        }
+        if let Ok(mut bd) = state.basalt_dir.lock() {
+            *bd = Some(dir.clone());
+        }
+    }
+    save_settings(app.clone());
+    Ok(json!({ "ok": true, "dir": dir.to_string_lossy().to_string(), "has_config": has_config, "bats_generated": bats_generated }))
+}
+
+#[tauri::command]
+fn start_install(app: AppHandle, state: tauri::State<'_, Shared>, model: String, dir: String) -> Result<(), String> {
+    {
+        let g = state.install.lock().map_err(|e| e.to_string())?;
+        if g.active {
+            return Err("install already running".to_string());
+        }
+    }
+    let cancel = state.cancel.clone();
+    let d = PathBuf::from(dir);
+    tauri::async_runtime::spawn(installer::run_install(app, model, d, cancel));
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_install(state: tauri::State<'_, Shared>) {
+    state.cancel.store(true, Ordering::Relaxed);
+}
+
+fn open_url_inner(url: &str) -> Result<(), String> {
+    let mut c = std::process::Command::new("powershell");
+    c.args(["-NoProfile", "-Command", &format!("Start-Process '{}'", url)]);
+    #[cfg(windows)]
+    c.creation_flags(CREATE_NO_WINDOW);
+    c.spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    open_url_inner(&url)
+}
+
+#[tauri::command]
+fn install_opencode() -> Result<String, String> {
+    if has_cmd("node") && has_cmd("npm") {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/c", "start", "\"OpenCode Install\"", "cmd", "/k", "npm i -g @opencode/cli@latest"]);
+        #[cfg(windows)]
+        c.creation_flags(CREATE_NO_WINDOW);
+        c.spawn().map_err(|e| e.to_string())?;
+        Ok("npm".to_string())
+    } else {
+        open_url_inner("https://opencode.ai")?;
+        Ok("site".to_string())
+    }
+}
+
+#[tauri::command]
+fn launch_bat(state: tauri::State<'_, Shared>, which: String) -> Result<String, String> {
+    let base = state.basalt_dir.lock().ok().and_then(|g| g.clone())
+        .ok_or_else(|| "Basalt folder not set — run Setup first".to_string())?;
+    let (title, bat, hidden) = match which.as_str() {
+        "start" => (Some("Basalt"), "start_basalt.bat", false),
+        "stop" => (None, "stop_basalt.bat", true),
+        "bench" => (Some("Bench"), "run_bench.bat", false),
+        "opencode" => (Some("OpenCode"), "opencode_basalt.bat", false),
+        other => return Err(format!("unknown launcher: {other}")),
+    };
+    run_bat(&base, title, bat, hidden)?;
+    Ok(bat.to_string())
+}
+
+#[tauri::command]
+fn hide_window(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+}
+
+#[tauri::command]
+fn exit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn start_window_drag(app: AppHandle) -> Result<(), String> {
+    match app.get_webview_window("main") {
+        Some(w) => w.start_dragging().map_err(|e| e.to_string()),
+        None => Err("window not found".into()),
+    }
+}
+
+// ============================ main ============================
 fn main() {
-    let base = find_base();
+    let settings = load_settings();
+    let basalt_dir = detect_basalt_dir(&settings);
 
     tauri::Builder::default()
         .manage(Shared {
-            base_dir: base,
             tray: Mutex::new(None),
             snapshot: Mutex::new(None),
+            settings: Mutex::new(settings),
+            basalt_dir: Mutex::new(basalt_dir),
+            install: Mutex::new(InstallProgress::default()),
+            cancel: Arc::new(AtomicBool::new(false)),
         })
-        .invoke_handler(tauri::generate_handler![launch_bat, hide_window, exit_app, get_state, start_window_drag])
+        .invoke_handler(tauri::generate_handler![
+            launch_bat, hide_window, exit_app, get_state, start_window_drag,
+            get_setup, get_models, point_to_dir, start_install, cancel_install,
+            install_opencode, open_url
+        ])
         .setup(|app| {
             let handle = app.handle().clone();
 
@@ -296,8 +565,10 @@ fn main() {
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => toggle_window(app),
                     "stop" => {
-                        let base = app.state::<Shared>().base_dir.clone();
-                        do_stop(base);
+                        let base = app.state::<Shared>().basalt_dir.lock().ok().and_then(|g| g.clone());
+                        if let Some(b) = base {
+                            do_stop(b);
+                        }
                     }
                     "exit" => app.exit(0),
                     _ => {}

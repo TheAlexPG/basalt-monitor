@@ -309,10 +309,6 @@ function applyStatus() {
   $('#device').classList.toggle('offline', status === 'off');
   $('#loadbar').style.display = status === 'load' ? 'flex' : 'none';
   $('#liveRow').style.display = status === 'gen' ? '' : 'none';
-  const dis = (id, on) => $(id).classList.toggle('dis', on);
-  dis('#lStart', status !== 'off');
-  dis('#lStop', status === 'off');
-  dis('#lBench', status === 'off' || status === 'load');
   txt('#stateText', {
     connecting: 'CONNECTING…',
     off: 'OFFLINE · SERVER NOT RESPONDING',
@@ -357,6 +353,7 @@ function fmtUp(s) {
 }
 
 let lastPayload = null;
+let currentBasaltDir = null;
 function render(p) {
   lastPayload = p;
   status = p.status || 'off';
@@ -364,7 +361,11 @@ function render(p) {
     serverAddr = `${p.server.host}:${p.server.port}`;
     txt('#footAddr', `http://${serverAddr}`);
   }
+  currentBasaltDir = p.basalt_dir || null;
+  if (!currentBasaltDir) showOnboarding(); else hideOnboarding();
+  if (p.install) renderInstall(p.install);
   applyStatus();
+  updateLauncherStates();
   if (p.data) bindData(p.data, p.health);
   applyPhase(p.data, p.health);
   drawChart(); drawSpark();
@@ -392,24 +393,185 @@ function toast(msg) {
   toastTimer = setTimeout(() => t.classList.remove('show'), 3000);
 }
 
-/* ---------- launcher wiring ---------- */
+/* ---------- onboarding + launcher state ---------- */
+let setupInfo = null;
+let modelsList = [];
+let obVisible = false;
+let obLoaded = false;
+
 const LAUNCH_MSG = {
   start: 'start_basalt.bat — вікно сервера відкривається…',
   stop: 'stop_basalt.bat — taskkill /F /T /IM basalt.exe',
   bench: 'run_bench.bat — консоль бенчмарку · результати в bench\\results.json',
   opencode: 'opencode_basalt.bat — сервер + OpenCode у вікні термінала',
 };
-for (const [id, which] of [['#lStart', 'start'], ['#lStop', 'stop'], ['#lBench', 'bench'], ['#lOpencode', 'opencode']]) {
+
+function setDis(id, on) { $(id).classList.toggle('dis', on); }
+
+function updateLauncherStates() {
+  const noBasalt = !currentBasaltDir;
+  setDis('#lStart', noBasalt || status !== 'off');
+  setDis('#lStop', noBasalt || status === 'off');
+  setDis('#lBench', noBasalt || status === 'off' || status === 'load');
+  const oc = $('#lOpencode');
+  const ocInstalled = setupInfo ? setupInfo.opencode_found : true;
+  if (!ocInstalled) {
+    oc.dataset.mode = 'install';
+    oc.querySelector('.ic').textContent = '⬇';
+    oc.querySelector('.t').textContent = 'Install OC';
+    oc.querySelector('.f').textContent = 'opencode.ai';
+    oc.title = 'OpenCode не знайдено — встановити';
+    setDis('#lOpencode', false);
+  } else {
+    oc.dataset.mode = 'launch';
+    oc.querySelector('.ic').textContent = '◧';
+    oc.querySelector('.t').textContent = 'OpenCode';
+    oc.querySelector('.f').textContent = 'opencode_basalt.bat';
+    oc.title = 'Starts the server if needed, then OpenCode';
+    setDis('#lOpencode', noBasalt);
+  }
+}
+
+/* ---------- launcher clicks ---------- */
+for (const [id, which] of [['#lStart', 'start'], ['#lStop', 'stop'], ['#lBench', 'bench']]) {
   $(id).addEventListener('click', async () => {
     if ($(id).classList.contains('dis')) return;
-    try {
-      await invoke('launch_bat', { which });
-      toast(LAUNCH_MSG[which]);
-    } catch (e) {
-      toast('помилка запуску: ' + e);
-    }
+    try { await invoke('launch_bat', { which }); toast(LAUNCH_MSG[which]); }
+    catch (e) { toast('помилка запуску: ' + e); }
   });
 }
+$('#lOpencode').addEventListener('click', async () => {
+  const oc = $('#lOpencode');
+  if (oc.classList.contains('dis')) return;
+  if (oc.dataset.mode === 'install') {
+    try {
+      const r = await invoke('install_opencode');
+      toast(r === 'npm' ? 'npm i -g @opencode/cli — див. вікно консолі' : 'відкриваю opencode.ai');
+    } catch (e) { toast('помилка: ' + e); }
+    return;
+  }
+  try { await invoke('launch_bat', { which: 'opencode' }); toast(LAUNCH_MSG.opencode); }
+  catch (e) { toast('помилка запуску: ' + e); }
+});
+
+/* ---------- onboarding ---------- */
+function showOnboarding() {
+  if (obVisible) return;
+  obVisible = true;
+  $('#onboard').style.display = 'flex';
+  $('#launch').style.display = 'none';
+  $('#content').style.display = 'none';
+  if (!obLoaded) loadSetup();
+}
+function hideOnboarding() {
+  if (!obVisible) return;
+  obVisible = false;
+  $('#onboard').style.display = 'none';
+  $('#launch').style.display = '';
+  $('#content').style.display = '';
+}
+async function loadSetup() {
+  obLoaded = true;
+  try {
+    setupInfo = await invoke('get_setup');
+    renderChecks();
+    if (!modelsList.length) {
+      modelsList = await invoke('get_models');
+      populateModels();
+    }
+    if (setupInfo.default_dir && !$('#obDir').value) $('#obDir').value = setupInfo.default_dir;
+  } catch (e) {
+    $('#obSub').textContent = 'setup scan failed: ' + e;
+  }
+}
+function obCheck(k, v, cls, note) {
+  return `<div class="ob-check"><span class="dot ${cls}"></span><span class="k">${k}</span><span class="v">${v}${note ? ' · ' + note : ''}</span></div>`;
+}
+function renderChecks() {
+  const s = setupInfo || {};
+  const rows = [];
+  if (s.gpu_name) {
+    rows.push(obCheck('GPU', s.gpu_name, s.gpu_blackwell ? 'ok' : 'warn', s.gpu_blackwell ? 'Blackwell ✓' : 'не Blackwell'));
+  } else {
+    rows.push(obCheck('GPU', 'nvidia-smi не знайдено', 'bad', 'потрібна NVIDIA Blackwell'));
+  }
+  if (s.disk_free != null) {
+    rows.push(obCheck('Диск', (s.disk_free / 1e9).toFixed(0) + ' GB вільно', s.disk_free > 4e10 ? 'ok' : 'warn', ''));
+  }
+  rows.push(obCheck('OpenCode', s.opencode_found ? 'встановлено' : 'не знайдено', s.opencode_found ? 'ok' : 'warn', s.opencode_found ? '' : 'кнопка → Install'));
+  rows.push(obCheck('Node', s.node_found ? 'є (npm)' : 'нема', s.node_found ? 'ok' : 'warn', s.node_found ? '' : 'для npm-інстаłu'));
+  $('#obChecks').innerHTML = rows.join('');
+}
+function populateModels() {
+  const sel = $('#obModel');
+  sel.innerHTML = modelsList.map(m => {
+    const gb = (m.size / 1e9).toFixed(1);
+    return `<option value="${m.id}">${m.name} — ${gb} GB · ${m.note}</option>`;
+  }).join('');
+  updateModelSize();
+}
+function updateModelSize() {
+  const m = modelsList.find(x => x.id === $('#obModel').value);
+  if (m) {
+    const ctx = m.ctx >= 1048576 ? (m.ctx / 1048576) + 'M' : Math.round(m.ctx / 1024) + 'K';
+    $('#obSize').innerHTML = `модель <b>${(m.size / 1e9).toFixed(1)} GB</b> · контекст <b>${ctx}</b> · + реліз ~0.11 GB`;
+  }
+}
+function fmtEta(s) {
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s / 60) + 'м ' + (s % 60) + 'с';
+  return Math.floor(s / 3600) + 'г ' + Math.floor((s % 3600) / 60) + 'хв';
+}
+function renderInstall(inst) {
+  const show = inst && (inst.active || inst.stage === 'done' || inst.error);
+  $('#obProgress').style.display = show ? 'flex' : 'none';
+  if (!show) { $('#obError').style.display = 'none'; return; }
+  const stageTxt = inst.stage === 'done' ? '✓ ' + inst.msg
+    : inst.stage === 'error' ? '✗ помилка'
+    : (inst.msg || inst.stage);
+  $('#obStage').textContent = stageTxt;
+  const pct = inst.total > 0 ? (inst.downloaded / inst.total * 100) : 0;
+  $('#obFill').style.width = clamp(pct, 0, 100) + '%';
+  let stats = '';
+  if (inst.active && inst.total > 0) {
+    stats = `${(inst.downloaded / 1e9).toFixed(2)} / ${(inst.total / 1e9).toFixed(2)} GB`;
+    if (inst.speed > 0) stats += ` · ${(inst.speed / 1e6).toFixed(1)} MB/s`;
+    if (inst.eta > 0) stats += ` · ETA ${fmtEta(inst.eta)}`;
+  }
+  $('#obStats').textContent = stats;
+  $('#obCancel').style.display = (inst.active && inst.stage !== 'done' && !inst.error) ? '' : 'none';
+  if (inst.error) { $('#obError').style.display = 'block'; $('#obError').textContent = inst.error; }
+  else { $('#obError').style.display = 'none'; }
+}
+
+/* onboarding wiring */
+$('#obRefresh').addEventListener('click', () => { obLoaded = false; loadSetup(); });
+$('#obModel').addEventListener('change', updateModelSize);
+$('#obPointBtn').addEventListener('click', async () => {
+  const path = $('#obPath').value.trim();
+  const msg = $('#obPointMsg');
+  if (!path) { msg.className = 'ob-msg err'; msg.textContent = 'вкажи шлях до теки Basalt'; return; }
+  msg.className = 'ob-msg'; msg.textContent = 'перевіряю…';
+  try {
+    const r = await invoke('point_to_dir', { path });
+    msg.className = 'ob-msg ok';
+    msg.textContent = '✓ підключено: ' + r.dir + (r.bats_generated ? ' · батники створено' : '') + (r.has_config ? '' : ' · УВАГА: config не знайдено');
+  } catch (e) {
+    msg.className = 'ob-msg err'; msg.textContent = '✗ ' + e;
+  }
+});
+$('#obInstall').addEventListener('click', async () => {
+  const model = $('#obModel').value;
+  const dir = $('#obDir').value.trim();
+  const err = $('#obError');
+  err.style.display = 'none';
+  if (!dir) { toast('вкажи теку інстаłu'); return; }
+  try { await invoke('start_install', { model, dir }); toast('інстаł розпочато'); }
+  catch (e) { err.style.display = 'block'; err.textContent = String(e); }
+});
+$('#obCancel').addEventListener('click', async () => {
+  try { await invoke('cancel_install'); toast('скасовано'); } catch (e) {}
+});
 $('#minBtn').addEventListener('click', () => invoke('hide_window'));
 $('#closeBtn').addEventListener('click', () => invoke('exit_app'));
 

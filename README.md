@@ -58,6 +58,28 @@ Output: `target\release\basalt-monitor.exe`.
 The server host/port are read from `basalt_config.json` (`server.host`, `server.port`); it defaults
 to `127.0.0.1:8080`.
 
+## First run — universal setup
+
+The app is portable (no hard-coded paths). On launch it looks for Basalt next to the
+`.exe` (walking up parent folders) and in a saved setting (`%APPDATA%\basalt-monitor\settings.json`).
+
+- **Basalt found** → the monitor works as described above.
+- **Basalt not found** → a **Setup** panel appears:
+  - system checks — GPU (warns if not an NVIDIA Blackwell / RTX 50xx, which Basalt requires),
+    free disk, OpenCode, Node/npm;
+  - **"I already have Basalt"** → type the folder path → *Connect* (validates `bin\basalt.exe`,
+    generates the missing `.bat` launchers, saves the folder);
+  - **"Or install Basalt + a model"** → pick a model (11 choices, 14 GB – 428 GB), an install
+    folder (default `%USERPROFILE%\Basalt`) → *Download & Install*. It fetches the latest Basalt
+    release from GitHub, extracts it, downloads the model from Hugging Face with **resume + live
+    progress + cancel**, then generates `basalt_config.json` and the `.bat` launchers.
+- The **OpenCode** button detects whether OpenCode is installed; if not, it becomes
+  **Install OpenCode** (runs `npm i -g @opencode/cli` when Node is present, otherwise opens
+  opencode.ai).
+
+The launcher buttons (Start / Stop / Bench / OpenCode) run the `.bat` files in that folder; they
+are disabled until a Basalt folder is set.
+
 ## How it works
 
 - **Backend (Rust / Tauri v2):** a background task polls `/metrics` and `/health` every second,
