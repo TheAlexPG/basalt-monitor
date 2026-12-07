@@ -1,0 +1,437 @@
+/* ============ Basalt Monitor frontend ============ */
+const Internals = window.__TAURI_INTERNALS__;
+const invoke = (cmd, args) => Internals.invoke(cmd, args || {});
+
+const $ = s => document.querySelector(s);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const fmtInt = n => Math.round(n).toLocaleString('en-US');
+const fmtK = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(Math.round(n));
+const gib = b => (b / 1073741824).toFixed(1);
+const txt = (id, v) => { $(id).textContent = v; };
+const html = (id, v) => { $(id).innerHTML = v; };
+
+let status = 'connecting';
+let upSince = null;
+let hist = new Array(60).fill(0);
+let serverAddr = '127.0.0.1:8080';
+let metaModel = '';
+let lastGen = null;      // last seen "live" object for the gen row
+let hexCells = [];
+
+/* ---------- static build ---------- */
+(function buildHex() {
+  const f = $('#hexfield');
+  for (let i = 0; i < 264; i++) {
+    const d = document.createElement('span');
+    d.className = 'hex';
+    f.appendChild(d);
+    hexCells.push(d);
+  }
+})();
+
+/* ---------- charts ---------- */
+function fitCanvas(cv, h) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth || cv.width;
+  cv.width = w * dpr; cv.height = h * dpr;
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { g, W: w, H: h };
+}
+function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+function toRgba(hex, a) {
+  hex = (hex || '').trim().replace('#', '');
+  if (hex.length === 3) hex = hex.split('').map(c => c + c).join('');
+  const n = parseInt(hex, 16) || 0;
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+}
+function drawChart() {
+  const cv = $('#chart');
+  const { g, W, H } = fitCanvas(cv, 132);
+  const acc = cssVar('--accent'), muted = cssVar('--muted'), line = cssVar('--line');
+  g.clearRect(0, 0, W, H);
+  const padL = 36, padR = 10, padT = 10, padB = 16;
+  const w = W - padL - padR, h = H - padT - padB;
+  const ymax = Math.max(600, Math.ceil(Math.max(...hist, 1) / 100) * 100 + 100);
+  const X = i => padL + w * i / (hist.length - 1);
+  const Y = v => padT + h * (1 - v / ymax);
+
+  g.font = '8.5px "JetBrains Mono", monospace';
+  g.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = Math.round(padT + h * (1 - i / 4)) + .5;
+    g.strokeStyle = toRgba(line || '#2b2b32', 1);
+    g.beginPath(); g.moveTo(padL, y); g.lineTo(W - padR, y); g.stroke();
+    g.fillStyle = muted; g.textAlign = 'right';
+    g.fillText(String(Math.round(ymax * i / 4)), padL - 5, y + 3);
+  }
+  g.textAlign = 'left'; g.fillText('-60s', padL, H - 4);
+  g.textAlign = 'right'; g.fillText('now', W - padR, H - 4);
+
+  if (status === 'off') {
+    g.strokeStyle = toRgba(muted, .6); g.setLineDash([5, 5]);
+    g.beginPath(); g.moveTo(padL, Y(0)); g.lineTo(W - padR, Y(0)); g.stroke();
+    g.setLineDash([]);
+    g.fillStyle = muted; g.textAlign = 'center';
+    g.font = '600 11px "Chakra Petch", sans-serif';
+    g.fillText('N O   S I G N A L', padL + w / 2, padT + h / 2);
+    return;
+  }
+
+  g.beginPath();
+  g.moveTo(X(0), Y(hist[0]));
+  for (let i = 1; i < hist.length; i++) g.lineTo(X(i), Y(hist[i]));
+  g.strokeStyle = acc; g.lineWidth = 2;
+  g.shadowColor = acc; g.shadowBlur = 8;
+  g.stroke();
+  g.shadowBlur = 0;
+  g.lineTo(X(hist.length - 1), padT + h); g.lineTo(X(0), padT + h); g.closePath();
+  const grad = g.createLinearGradient(0, padT, 0, padT + h);
+  grad.addColorStop(0, toRgba(acc, .28)); grad.addColorStop(1, toRgba(acc, 0));
+  g.fillStyle = grad; g.fill();
+
+  const last = hist[hist.length - 1];
+  g.fillStyle = acc;
+  g.beginPath(); g.arc(X(hist.length - 1), Y(last), 3, 0, 7); g.fill();
+  if (last > 0) {
+    g.font = '600 9.5px "JetBrains Mono", monospace'; g.textAlign = 'right';
+    g.fillText(last.toFixed(0), X(hist.length - 1) - 6, Y(last) - 6);
+  }
+}
+function drawSpark() {
+  const cv = $('#spark');
+  const { g, W, H } = fitCanvas(cv, 46);
+  const acc = cssVar('--accent');
+  g.clearRect(0, 0, W, H);
+  const ymax = Math.max(600, Math.max(...hist, 1));
+  const X = i => 2 + (W - 4) * i / (hist.length - 1);
+  const Y = v => H - 4 - (H - 10) * (v / ymax);
+  g.beginPath(); g.moveTo(X(0), Y(hist[0]));
+  for (let i = 1; i < hist.length; i++) g.lineTo(X(i), Y(hist[i]));
+  g.strokeStyle = acc; g.lineWidth = 1.5; g.shadowColor = acc; g.shadowBlur = 5; g.stroke(); g.shadowBlur = 0;
+  g.lineTo(X(hist.length - 1), H - 2); g.lineTo(X(0), H - 2); g.closePath();
+  const grad = g.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, toRgba(acc, .25)); grad.addColorStop(1, toRgba(acc, 0));
+  g.fillStyle = grad; g.fill();
+}
+
+/* ---------- hardware ---------- */
+const C_RING = 194.8;
+function setRing(ringId, numId, pct) {
+  $(ringId).style.strokeDashoffset = (C_RING * (1 - clamp(pct, 0, 100) / 100)).toFixed(1);
+  txt(numId, Math.round(pct));
+}
+function setFill(id, pct) { $(id).style.width = clamp(pct, 0, 100).toFixed(1) + '%'; }
+
+function bindHardware(d) {
+  const hw = d.hardware, hs = d.hardware_static;
+  if (!hw) return;
+  const g = (hw.gpus || [])[0];
+  if (hs && hs.gpus && hs.gpus[0]) txt('#hwName', hs.gpus[0].name);
+  if (hs) txt('#hwStatic', `DRIVER ${hs.driver || '—'} · CUDA ${hs.cuda || '—'}`);
+  if (hs && hs.threads) txt('#cpuCap', hs.threads + ' threads');
+  if (g) {
+    setRing('#gpuRing', '#gpuNum', g.util || 0);
+    setFill('#vramFill', (g.mem_used / (g.mem_total || 1)) * 100);
+    txt('#vramVal', `${gib(g.mem_used || 0)} / ${gib(g.mem_total || 0)} GiB`);
+    const plim = g.power_limit || 600;
+    setFill('#powFill', (g.power || 0) / plim * 100);
+    txt('#powVal', `${Math.round(g.power || 0)} / ${Math.round(plim)} W`);
+    setFill('#tmpFill', g.temp || 0);
+    txt('#tmpVal', `${Math.round(g.temp || 0)} °C`);
+    $('#tmpFill').classList.toggle('hot', (g.temp || 0) > 80);
+    txt('#pcieRx', (g.pcie_rx_mb || 0).toFixed(1));
+    txt('#pcieTx', (g.pcie_tx_mb || 0).toFixed(1));
+    txt('#smClock', Math.round(g.sm_clock || 0));
+    txt('#memClock', Math.round(g.mem_clock || 0));
+    const vp = g.vram_parts;
+    if (vp) {
+      txt('#vpExperts', gib(vp.experts || 0) + 'G');
+      txt('#vpKv', Math.round((vp.kv || 0) / 1048576) + 'M');
+      txt('#vpOther', gib(vp.other || 0) + 'G');
+    }
+  }
+  setRing('#cpuRing', '#cpuNum', hw.cpu || 0);
+  setFill('#ramFill', (hw.ram_used / (hw.ram_total || 1)) * 100);
+  txt('#ramVal', `${gib(hw.ram_used || 0)} / ${gib(hw.ram_total || 0)} GiB`);
+}
+
+/* ---------- requests table ---------- */
+function chipClass(finish) {
+  if (finish === 'stop') return 'stop';
+  if (finish === 'length') return 'length';
+  return 'err';
+}
+function bindTable(d) {
+  const tb = $('#reqBody');
+  for (const tr of [...tb.querySelectorAll('tr:not(#liveRow)')]) tr.remove();
+  const reqs = d.requests || [];
+  txt('#reqMeta', `RECENT ${Math.min(reqs.length, 6)} / ${fmtInt((d.totals || {}).requests || 0)}`);
+  for (const r of reqs.slice(0, 6)) {
+    const reuse = r.prompt_tokens ? (r.reused / r.prompt_tokens * 100) : 0;
+    const wpx = clamp((r.decode_tok_s || 0) / 700 * 46, 3, 46);
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      `<td>${r.id || '—'}</td><td>${fmtInt(r.prompt_tokens || 0)}</td><td>${reuse.toFixed(1)}%</td>` +
+      `<td>${fmtInt(r.output_tokens || 0)}</td>` +
+      `<td><span class="mini" style="width:${wpx.toFixed(0)}px"></span>${(r.decode_tok_s || 0).toFixed(1)}</td>` +
+      `<td><span class="chip ${chipClass(r.finish)}">${r.finish || '—'}</span></td>`;
+    tb.appendChild(tr);
+  }
+}
+function bindLiveRow(d) {
+  const lv = d.live || {};
+  if (!lv.generated && !lv.tok_s) { $('#liveRow').style.display = 'none'; return; }
+  $('#liveRow').style.display = '';
+  txt('#livePrompt', fmtInt(lv.prompt_tokens || 0));
+  txt('#liveReuse', '—');
+  txt('#liveOut', fmtInt(lv.generated || 0));
+  txt('#liveRate', (lv.tok_s || 0).toFixed(1));
+}
+
+/* ---------- experts ---------- */
+function bindExperts(d) {
+  const em = d.experts_map || {};
+  const eng = d.engine || {};
+  const tier = em.tier || [];
+  const routed = em.routed || [];
+  if (eng.expert_total) txt('#expertTotal', fmtInt(eng.expert_total));
+  if (eng.expert_cache_mib) txt('#expertCache', (eng.expert_cache_mib / 1024).toFixed(1) + ' GiB');
+  const counts = [0, 0, 0, 0];
+  let lookups = 0;
+  for (let i = 0; i < tier.length; i++) counts[clamp(tier[i], 0, 3)]++;
+  for (const r of routed) lookups += r || 0;
+  txt('#lookups', fmtInt(lookups));
+  const len = tier.length || 1;
+  txt('#lgVram', fmtInt(counts[0]) + ` (${(counts[0] / len * 100).toFixed(0)}%)`);
+  txt('#lgPeer', fmtInt(counts[1]));
+  txt('#lgRam', fmtInt(counts[2]));
+  txt('#lgSsd', fmtInt(counts[3]));
+  const busy = status === 'gen';
+  for (let i = 0; i < hexCells.length; i++) {
+    const c = hexCells[i];
+    const t = tier.length ? clamp(tier[i % tier.length], 0, 3) : 0;
+    c.style.background = `var(--hex${t})`;
+    c.style.opacity = tier.length ? (busy ? (.45 + Math.random() * .55).toFixed(2) : '.8') : '.25';
+  }
+}
+
+/* ---------- main data bind ---------- */
+function bindData(d, h) {
+  const eng = d.engine || {};
+  const lv = d.live || {};
+  const totals = d.totals || {};
+  const reqs = d.requests || [];
+  const best = d.best || {};
+  lastGen = lv;
+
+  if (eng.version) txt('#tbver', 'v' + eng.version);
+  metaModel = [
+    eng.model || '—',
+    eng.quant ? eng.quant.toUpperCase() : null,
+    eng.kv ? 'KV ' + String(eng.kv).toUpperCase() : null,
+    eng.max_context ? (eng.max_context >= 1048576 ? (eng.max_context / 1048576) + 'M CTX' : fmtK(eng.max_context) + ' CTX') : null,
+  ].filter(Boolean).join(' · ');
+
+  /* history chart */
+  const h60 = (d.history && d.history.tok_s) || [];
+  hist = h60.slice(-60);
+  while (hist.length < 60) hist.unshift(0);
+
+  /* hero */
+  if (status === 'gen') {
+    txt('#heroLabel', 'DECODE — LIVE');
+    txt('#tokRate', (lv.tok_s || 0).toFixed(1));
+    txt('#heroSub', `${fmtInt(lv.generated || 0)} tok generated · ${(lv.elapsed_s || 0).toFixed(1)}s · ${(lv.phase || 'answering')}`);
+  } else if (status === 'idle' && reqs.length) {
+    const r = reqs[0];
+    txt('#heroLabel', 'DECODE — LAST REQUEST');
+    txt('#tokRate', (r.decode_tok_s || 0).toFixed(1));
+    txt('#heroSub', `${r.id || '—'} · ${fmtInt(r.output_tokens || 0)} tok · ${r.path || ''}`);
+  } else if (status === 'load') {
+    txt('#heroLabel', 'DECODE —');
+    txt('#tokRate', '—');
+    txt('#heroSub', 'waiting for model load');
+  } else {
+    txt('#heroLabel', 'DECODE —');
+    txt('#tokRate', '———');
+    txt('#heroSub', 'no server · start basalt to begin');
+  }
+
+  /* chips */
+  const r0 = reqs[0];
+  txt('#cTTFT', r0 && r0.ttft_s != null ? r0.ttft_s.toFixed(2) + 's' : '—');
+  txt('#cPre', best.prefill && best.prefill.tok_s ? fmtK(best.prefill.tok_s) : '—');
+  let off = 0, acc = 0;
+  for (const r of reqs) { off += r.drafts_offered || 0; acc += r.drafts_accepted || 0; }
+  txt('#cDraft', off ? (acc / off * 100).toFixed(1) + '%' : '—');
+  txt('#cDraftLen', r0 && r0.draft_len != null ? r0.draft_len.toFixed(2) : '—');
+
+  /* cache */
+  const prompt = totals.prompt || 0, reused = totals.reused || 0;
+  const pct = prompt ? (reused / prompt * 100) : 0;
+  txt('#cachePct', prompt ? pct.toFixed(1) : '—');
+  setFill('#cacheFill', pct);
+  txt('#cPrompt', prompt ? fmtInt(prompt) : '—');
+  txt('#cReused', reused ? fmtInt(reused) : '—');
+  txt('#cLastReuse', r0 && r0.prompt_tokens ? (r0.reused / r0.prompt_tokens * 100).toFixed(1) + '%' : '—');
+  txt('#cacheSince', `SESSION · ${fmtInt(totals.requests || 0)} REQ`);
+  const conv = d.conversation || {};
+  txt('#cParked', fmtInt(conv.parked || 0));
+  txt('#cRestored', fmtInt(conv.restored || 0));
+  txt('#cEvict', fmtInt(conv.evictions || 0));
+  txt('#cRefused', fmtInt(conv.refused || 0));
+
+  /* requests grid */
+  const written = totals.written || 0, decodeMs = totals.decode_ms || 0;
+  html('#gReq', fmtInt(totals.requests || 0));
+  html('#gOut', written ? fmtK(written) + ' <small>tok</small>' : '—');
+  html('#gAvg', decodeMs > 0 ? Math.round(written / (decodeMs / 1000)) + ' <small>t/s</small>' : '—');
+  html('#gBestD', best.decode && best.decode.tok_s ? Math.round(best.decode.tok_s) + ' <small>t/s</small>' : '—');
+  html('#gBestP', best.prefill && best.prefill.tok_s ? fmtK(best.prefill.tok_s) + ' <small>t/s</small>' : '—');
+  txt('#gWritten', written ? fmtInt(written) : '—');
+
+  bindTable(d);
+  bindLiveRow(d);
+  bindExperts(d);
+  bindHardware(d);
+  upSince = totals.since || null;
+}
+
+/* ---------- status handling ---------- */
+function applyStatus() {
+  const led = $('#led');
+  led.className = 'led' + (
+    status === 'gen' ? ' ok pulse' :
+    status === 'idle' ? ' ok' :
+    status === 'load' ? ' warn pulse' :
+    status === 'off' ? ' bad' : '');
+  $('#device').classList.toggle('offline', status === 'off');
+  $('#loadbar').style.display = status === 'load' ? 'flex' : 'none';
+  $('#liveRow').style.display = status === 'gen' ? '' : 'none';
+  const dis = (id, on) => $(id).classList.toggle('dis', on);
+  dis('#lStart', status !== 'off');
+  dis('#lStop', status === 'off');
+  dis('#lBench', status === 'off' || status === 'load');
+  txt('#stateText', {
+    connecting: 'CONNECTING…',
+    off: 'OFFLINE · SERVER NOT RESPONDING',
+    load: 'LOADING MODEL',
+    idle: 'ONLINE · IDLE',
+    gen: 'ONLINE · GENERATING',
+  }[status] || status);
+}
+
+function applyPhase(d, h) {
+  if (status === 'off') { txt('#phase', serverAddr); return; }
+  if (status === 'connecting') { txt('#phase', '—'); return; }
+  if (status === 'load') {
+    const pct = (d && d.load && d.load.percent) ?? (h && h.percent) ?? null;
+    const gibv = d && d.load && d.load.gib;
+    const fill = $('#loadFill');
+    if (pct != null) {
+      fill.classList.remove('indet');
+      fill.style.width = clamp(pct, 0, 100) + '%';
+      txt('#loadText', `LOADING WEIGHTS — ${Math.round(pct)}%` + (gibv ? ` · ${gibv.toFixed(1)} GiB placed` : ''));
+      txt('#phase', `LOADING ${Math.round(pct)}%`);
+    } else {
+      fill.classList.add('indet');
+      txt('#loadText', 'LOADING WEIGHTS…');
+      txt('#phase', 'LOADING');
+    }
+    return;
+  }
+  const lv = (d && d.live) || {};
+  const slots = lv.slots || {};
+  if (status === 'gen') {
+    const ph = lv.phase ? String(lv.phase).toUpperCase() : 'GENERATING';
+    txt('#phase', `${ph}${lv.generated ? ' · ' + fmtInt(lv.generated) + ' TOK' : ''}`);
+  } else {
+    txt('#phase', `QUEUE ${lv.queued || 0} · SLOT ${slots.active || 0}/${slots.total || 0}`);
+  }
+}
+
+function fmtUp(s) {
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), ss = Math.floor(s % 60);
+  return [h, m, ss].map(n => String(n).padStart(2, '0')).join(':');
+}
+
+let lastPayload = null;
+function render(p) {
+  lastPayload = p;
+  status = p.status || 'off';
+  if (p.server) {
+    serverAddr = `${p.server.host}:${p.server.port}`;
+    txt('#footAddr', `http://${serverAddr}`);
+  }
+  applyStatus();
+  if (p.data) bindData(p.data, p.health);
+  applyPhase(p.data, p.health);
+  drawChart(); drawSpark();
+}
+
+/* ---------- tickers ---------- */
+setInterval(() => {
+  let up = '--:--:--';
+  if (status !== 'off' && upSince) up = fmtUp(Math.max(0, Date.now() / 1000 - upSince));
+  const p = lastPayload;
+  txt('#metaRow', p && p.data
+    ? `${metaModel} · UP ${up}`
+    : (status === 'off' ? `${serverAddr} · no response · UP ${up}` : `${serverAddr} · waiting…`));
+  const dot = $('#pollDot');
+  if (status !== 'off') dot.classList.toggle('blink');
+}, 1000);
+
+/* ---------- toast ---------- */
+let toastTimer = null;
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 3000);
+}
+
+/* ---------- launcher wiring ---------- */
+const LAUNCH_MSG = {
+  start: 'start_basalt.bat — вікно сервера відкривається…',
+  stop: 'stop_basalt.bat — taskkill /F /T /IM basalt.exe',
+  bench: 'run_bench.bat — консоль бенчмарку · результати в bench\\results.json',
+  opencode: 'opencode_basalt.bat — сервер + OpenCode у вікні термінала',
+};
+for (const [id, which] of [['#lStart', 'start'], ['#lStop', 'stop'], ['#lBench', 'bench'], ['#lOpencode', 'opencode']]) {
+  $(id).addEventListener('click', async () => {
+    if ($(id).classList.contains('dis')) return;
+    try {
+      await invoke('launch_bat', { which });
+      toast(LAUNCH_MSG[which]);
+    } catch (e) {
+      toast('помилка запуску: ' + e);
+    }
+  });
+}
+$('#minBtn').addEventListener('click', () => invoke('hide_window'));
+$('#closeBtn').addEventListener('click', () => invoke('exit_app'));
+
+// window drag by header — explicit command (buttons excluded so they stay clickable)
+document.querySelector('.titlebar').addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  if (e.target.closest('button')) return;
+  invoke('start_window_drag').catch(() => {});
+});
+
+/* ---------- resize / init ---------- */
+new ResizeObserver(() => { drawChart(); drawSpark(); }).observe(document.body);
+
+applyStatus();
+drawChart(); drawSpark();
+async function poll() {
+  try {
+    const s = await invoke('get_state');
+    render(s);
+  } catch (e) {
+    /* IPC not ready yet */
+  }
+}
+poll();
+setInterval(poll, 1000);

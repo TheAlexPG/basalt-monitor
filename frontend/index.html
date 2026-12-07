@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Basalt Monitor</title>
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="device" id="device">
+  <span class="screw tl"></span><span class="screw tr"></span><span class="screw bl"></span><span class="screw br"></span>
+
+  <div class="titlebar">
+    <span class="dragzone">
+      <svg class="logo" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M16.6 6 L14.3 9.98 L9.7 9.98 L7.4 6 L9.7 2.02 L14.3 2.02 Z" fill="var(--accent)"/>
+        <path d="M11.2 14.8 L9.1 18.44 L4.9 18.44 L2.8 14.8 L4.9 11.16 L9.1 11.16 Z" fill="var(--accent2)"/>
+        <path d="M21.2 14.8 L19.1 18.44 L14.9 18.44 L12.8 14.8 L14.9 11.16 L19.1 11.16 Z" fill="var(--muted)"/>
+      </svg>
+      <span class="tbtitle">BASALT<b>//</b>MONITOR</span>
+    </span>
+    <span class="tbver" id="tbver">v—</span>
+    <span class="tbspacer"></span>
+    <span class="led" id="led"></span>
+    <button class="wbtn" id="minBtn" title="Hide to tray">—</button>
+    <button class="wbtn" id="closeBtn" title="Exit">✕</button>
+  </div>
+  <div class="hazard"></div>
+
+  <div class="statusbar">
+    <div class="staterow">
+      <span id="stateText">CONNECTING…</span>
+      <span class="phase" id="phase">—</span>
+    </div>
+    <div class="metarow" id="metaRow">waiting for first snapshot…</div>
+  </div>
+
+  <div class="loadbar" id="loadbar">
+    <div class="track"><div class="fill" id="loadFill" style="width:0%"></div></div>
+    <span id="loadText">LOADING…</span>
+  </div>
+
+  <div class="launch">
+    <div class="lbtn" id="lStart" title="Opens the server window (start_basalt.bat)">
+      <span class="ic">▶</span><span class="t">Start Basalt</span><span class="f">start_basalt.bat</span>
+    </div>
+    <div class="lbtn danger" id="lStop" title="Runs stop_basalt.bat hidden (taskkill, no pause window)">
+      <span class="ic">■</span><span class="t">Stop Basalt</span><span class="f">stop_basalt.bat</span>
+    </div>
+    <div class="lbtn" id="lBench" title="Context benchmark against the running server">
+      <span class="ic">⚡</span><span class="t">Bench</span><span class="f">run_bench.bat</span>
+    </div>
+    <div class="lbtn" id="lOpencode" title="Starts the server if needed, then OpenCode">
+      <span class="ic">◧</span><span class="t">OpenCode</span><span class="f">opencode_basalt.bat</span>
+    </div>
+  </div>
+
+  <div class="content" id="content">
+
+    <!-- hero speed -->
+    <div class="hero">
+      <div>
+        <div class="hero-label" id="heroLabel">DECODE — WAITING</div>
+        <div class="hero-num"><span id="tokRate">———</span><small>TOK/S</small></div>
+        <div class="hero-sub" id="heroSub">no snapshot yet</div>
+      </div>
+      <canvas id="spark" width="150" height="46"></canvas>
+    </div>
+    <div class="chips">
+      <span class="chipv">TTFT <b id="cTTFT">—</b></span>
+      <span class="chipv">PREFILL BEST <b id="cPre">—</b></span>
+      <span class="chipv">DRAFT ACC <b id="cDraft">—</b></span>
+      <span class="chipv">DRAFT LEN <b id="cDraftLen">—</b></span>
+    </div>
+
+    <!-- 60s chart -->
+    <div class="panel">
+      <h3>Throughput — 60s <span class="h3r" id="chartMeta">DECODE TOK/S</span></h3>
+      <div class="chartwrap">
+        <canvas id="chart"></canvas>
+      </div>
+    </div>
+
+    <!-- cache hits -->
+    <div class="panel">
+      <h3>Cache Hits <span class="h3r" id="cacheSince">SESSION · —</span></h3>
+      <div class="cacherow">
+        <div class="cachebig">
+          <div class="pct"><span id="cachePct">—</span><small>%</small></div>
+          <div class="cap">Prefix cache hit</div>
+        </div>
+        <div class="cachemid">
+          <div class="track" style="margin-top:0"><div class="fill" id="cacheFill" style="width:0%"></div></div>
+          <div class="kvrow"><span class="k">PROMPT TOKENS</span><span class="v" id="cPrompt">—</span></div>
+          <div class="kvrow"><span class="k">REUSED (CACHE)</span><span class="v accent" id="cReused">—</span></div>
+          <div class="kvrow"><span class="k">LAST REQ REUSE</span><span class="v" id="cLastReuse">—</span></div>
+        </div>
+      </div>
+      <div class="convarrow">
+        <span>CONV CACHE: parked <b id="cParked">0</b></span>
+        <span>restored <b id="cRestored">0</b></span>
+        <span>evictions <b id="cEvict">0</b></span>
+        <span>refused <b id="cRefused">0</b></span>
+      </div>
+    </div>
+
+    <!-- experts map -->
+    <div class="panel">
+      <h3>Experts · <span id="expertTotal">—</span> <span class="h3r">LOOKUPS/S <b class="val" id="lookups">0</b> · CACHE <span id="expertCache">—</span></span></h3>
+      <div class="hexfield" id="hexfield"></div>
+      <div class="legend">
+        <span><i style="background:var(--hex0)"></i>VRAM <b id="lgVram">0</b></span>
+        <span><i style="background:var(--hex1)"></i>PEER <b id="lgPeer">0</b></span>
+        <span><i style="background:var(--hex2)"></i>RAM <b id="lgRam">0</b></span>
+        <span><i style="background:var(--hex3)"></i>SSD <b id="lgSsd">0</b></span>
+      </div>
+    </div>
+
+    <!-- requests -->
+    <div class="panel">
+      <h3>Requests <span class="h3r" id="reqMeta">RECENT —</span></h3>
+      <div class="grid">
+        <div class="cell"><div class="k">Requests</div><div class="v" id="gReq">—</div></div>
+        <div class="cell"><div class="k">Output</div><div class="v" id="gOut">—</div></div>
+        <div class="cell"><div class="k">Avg decode</div><div class="v" id="gAvg">—</div></div>
+        <div class="cell"><div class="k">Best decode</div><div class="v" id="gBestD">—</div></div>
+        <div class="cell"><div class="k">Best prefill</div><div class="v" id="gBestP">—</div></div>
+        <div class="cell"><div class="k">Written</div><div class="v" id="gWritten">—</div></div>
+      </div>
+      <table>
+        <thead><tr><th>id</th><th>prompt</th><th>reuse</th><th>out</th><th>t/s</th><th>end</th></tr></thead>
+        <tbody id="reqBody">
+          <tr class="liverow" id="liveRow" style="display:none">
+            <td id="liveId">live</td><td id="livePrompt">—</td><td id="liveReuse">—</td><td id="liveOut">—</td><td id="liveRate">—</td><td><span class="chip live">LIVE</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- hardware -->
+    <div class="panel">
+      <h3>Hardware · <span id="hwName">GPU</span> <span class="h3r" id="hwStatic">—</span></h3>
+      <div class="hwtop">
+        <div class="ringbox">
+          <svg class="ring" viewBox="0 0 84 84">
+            <circle cx="42" cy="42" r="38.5" fill="none" stroke="var(--line2)" stroke-width="3" stroke-dasharray="1.4 6.6"/>
+            <circle cx="42" cy="42" r="31" fill="none" stroke="rgba(0,0,0,.5)" stroke-width="7"/>
+            <circle id="gpuRing" cx="42" cy="42" r="31" fill="none" stroke="var(--accent)" stroke-width="7" stroke-dasharray="194.8" stroke-dashoffset="194.8" transform="rotate(-90 42 42)"/>
+            <text x="42" y="42" text-anchor="middle" class="ring-num" id="gpuNum">0</text>
+            <text x="42" y="55" text-anchor="middle" class="ring-unit">% GPU</text>
+          </svg>
+          <div class="ring-cap">Load</div>
+        </div>
+        <div class="ringbox">
+          <svg class="ring" viewBox="0 0 84 84">
+            <circle cx="42" cy="42" r="38.5" fill="none" stroke="var(--line2)" stroke-width="3" stroke-dasharray="1.4 6.6"/>
+            <circle cx="42" cy="42" r="31" fill="none" stroke="rgba(0,0,0,.5)" stroke-width="7"/>
+            <circle id="cpuRing" cx="42" cy="42" r="31" fill="none" stroke="var(--accent2)" stroke-width="7" stroke-dasharray="194.8" stroke-dashoffset="194.8" transform="rotate(-90 42 42)"/>
+            <text x="42" y="42" text-anchor="middle" class="ring-num" id="cpuNum">0</text>
+            <text x="42" y="55" text-anchor="middle" class="ring-unit">% CPU</text>
+          </svg>
+          <div class="ring-cap" id="cpuCap">threads</div>
+        </div>
+        <div class="hwsep"></div>
+        <div class="hwmini">
+          SM <b id="smClock">—</b> MHz · MEM <b id="memClock">—</b> MHz<br>
+          PCIe RX <b id="pcieRx">—</b> · TX <b id="pcieTx">—</b> MB/s<br>
+          VRAM: experts <b id="vpExperts">—</b> · kv <b id="vpKv">—</b> · other <b id="vpOther">—</b>
+        </div>
+      </div>
+      <div class="meters">
+        <div class="meter"><div class="row"><span class="l">VRAM</span><span class="v" id="vramVal">—</span></div><div class="track"><div class="fill" id="vramFill" style="width:0%"></div></div></div>
+        <div class="meter"><div class="row"><span class="l">RAM</span><span class="v" id="ramVal">—</span></div><div class="track"><div class="fill" id="ramFill" style="width:0%"></div></div></div>
+        <div class="meter"><div class="row"><span class="l">Power</span><span class="v" id="powVal">—</span></div><div class="track"><div class="fill" id="powFill" style="width:0%"></div></div></div>
+        <div class="meter"><div class="row"><span class="l">Temp</span><span class="v" id="tmpVal">—</span></div><div class="track"><div class="fill" id="tmpFill" style="width:0%"></div></div></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="hazard"></div>
+  <div class="footer">
+    <div class="footmeta" style="text-align:left"><span id="pollDot"></span>POLL /METRICS · 1.0s<br>thin client · bat-launcher · tray</div>
+    <div class="footmeta" id="footAddr">http://127.0.0.1:8080</div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

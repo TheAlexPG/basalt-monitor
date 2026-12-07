@@ -1,0 +1,84 @@
+# Basalt Monitor
+
+An industrial-style **system-tray monitor** for the **Basalt** local LLM
+inference server (OpenAI-compatible API). A thin-client **Rust + Tauri** app that watches the
+server lifecycle and shows live stats — request throughput, cache-hit rate, GPU/VRAM, expert-cache
+tiers and a recent-request table — plus one-click launchers for the server's batch scripts.
+
+> Single self-contained `.exe`. No install, no runtime deps beyond WebView2 (present on Windows 10/11).
+
+## Features
+
+- **Lifecycle aware** — tracks the server automatically: `OFFLINE → LOADING (weight progress) → IDLE → GENERATING`.
+- **Live metrics** (polled from `GET /metrics` + `/health` once per second):
+  - decode / prefill throughput with a 60 s chart and sparkline
+  - **prefix cache hit %**, reused-token totals, conversation-cache stats
+  - per-request table (tokens, reuse %, tok/s, finish reason) and session totals
+  - expert-cache tier map (VRAM / peer / RAM / SSD) and lookups/s
+  - GPU load, VRAM, power, temperature, PCIe, CPU and RAM gauges
+- **System tray** — hexagon icon whose status dot changes colour (green / amber / red).
+  - **Left click**: show / hide the window. **Right click**: menu — *Open · Stop Basalt · Exit*.
+- **Batch launchers** (the `.bat` files are never modified, only executed):
+  - `▶ Start Basalt` → `start_basalt.bat` (opens the server window)
+  - `■ Stop Basalt`  → `stop_basalt.bat` (runs hidden — `taskkill`, no "press any key" window)
+  - `⚡ Bench`        → `run_bench.bat`
+  - `◧ OpenCode`     → `opencode_basalt.bat`
+- **Industrial UI** — dark charcoal + amber, hazard stripes, rivets, Chakra Petch / Rajdhani /
+  JetBrains Mono, canvas-drawn charts. Drag the window by its header.
+
+## Requirements
+
+- **Windows 10/11** (x64) with **WebView2** runtime (ships with Windows).
+- To **build**: Rust (MSVC toolchain) and Visual Studio Build Tools. On machines that also have
+  MSYS2/MinGW on `PATH`, use `build.ps1` — it loads the VC environment and forces the `cc` crate
+  to use `cl.exe` (otherwise `vswhom-sys` compiles with GCC and fails to link under MSVC).
+
+## Build
+
+```powershell
+# one-time asset generation (fonts + icons), needs Node.js and internet for fonts:
+node tools\gen_icons.js
+node tools\gen_fonts.js
+
+# build (handles the MSVC-vs-MSYS2 quirk); optionally deploy the exe elsewhere:
+.\build.ps1
+.\build.ps1 -DeployTo "C:\path\to\basalt-monitor.exe"
+```
+
+Output: `target\release\basalt-monitor.exe`.
+
+## Usage
+
+1. Place `basalt-monitor.exe` in the folder that contains your Basalt `start_basalt.bat` /
+   `stop_basalt.bat` / `run_bench.bat` and `basalt_config.json` (the app looks there, then walks up
+   parent folders).
+2. Run it. The window opens and a hexagon icon appears in the tray (may be under the overflow ▲).
+3. `—` hides to tray, `✕` exits. Use the tray icon or the `▶ / ■ / ⚡ / ◧` buttons to control the server.
+
+The server host/port are read from `basalt_config.json` (`server.host`, `server.port`); it defaults
+to `127.0.0.1:8080`.
+
+## How it works
+
+- **Backend (Rust / Tauri v2):** a background task polls `/metrics` and `/health` every second,
+  derives the server state, updates the tray icon, and stores the latest snapshot. The frontend
+  pulls it via a `get_state` command; launcher buttons call `launch_bat`, which spawns the `.bat`
+  files (`cmd` with `CREATE_NO_WINDOW`; `stop` feeds `<nul` so the script's `pause` returns at once).
+- **Frontend:** plain HTML/CSS/JS (no bundler), embedded into the `.exe`. Talks to Rust through
+  `window.__TAURI_INTERNALS__.invoke`. Charts and gauges are drawn on `<canvas>` / SVG.
+
+## Project layout
+
+```
+src/main.rs          Tauri app: tray, monitor task, launcher + window commands
+frontend/            index.html, style.css, app.js, fonts.css, fonts/
+capabilities/        tauri capability (core:default)
+icons/               tray PNGs (ok/warn/bad) + app.ico / icon.ico
+tools/               gen_icons.js, gen_fonts.js (asset generators)
+tauri.conf.json      window + build config
+build.ps1            MSVC-safe release build
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
