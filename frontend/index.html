@@ -108,6 +108,9 @@
     <div class="lbtn" id="lOpencode" title="Starts the server if needed, then OpenCode">
       <span class="ic">◧</span><span class="t">OpenCode</span><span class="f">opencode_basalt.bat</span>
     </div>
+    <div class="lbtn" id="lLan" title="Toggle LAN exposure (0.0.0.0) — restarts Basalt">
+      <span class="ic">⇄</span><span class="t">LAN</span><span class="f" id="lLanF">127.0.0.1</span>
+    </div>
   </div>
 
   <div class="content" id="content">
@@ -126,6 +129,8 @@
       <span class="chipv">PREFILL BEST <b id="cPre">—</b></span>
       <span class="chipv">DRAFT ACC <b id="cDraft">—</b></span>
       <span class="chipv">DRAFT LEN <b id="cDraftLen">—</b></span>
+      <span class="chipv">MODALITY <b id="cModal">—</b></span>
+      <span class="chipv">VISION <b id="cVision">—</b></span>
     </div>
 
     <!-- 60s chart -->
@@ -235,7 +240,10 @@
   <div class="hazard"></div>
   <div class="footer">
     <div class="footmeta" style="text-align:left"><span id="pollDot"></span>POLL /METRICS · 1.0s<br>thin client · bat-launcher · tray</div>
-    <div class="footmeta" id="footAddr">http://127.0.0.1:8080</div>
+    <div class="footmeta" style="text-align:right">
+      <div class="netrow" id="netRow"></div>
+      <div id="footAddr">http://127.0.0.1:8080</div>
+    </div>
   </div>
 </div>
 

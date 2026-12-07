@@ -1,6 +1,6 @@
 [package]
 name = "basalt-monitor"
-version = "0.2.0"
+version = "0.3.0"
 description = "Basalt server monitor — universal thin-client tray app with installer"
 edition = "2021"
 rust-version = "1.77"
@@ -14,6 +14,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 tokio = { version = "1", features = ["time", "fs", "io-util"] }
+local-ip-address = "0.6"
 
 [profile.release]
 lto = true

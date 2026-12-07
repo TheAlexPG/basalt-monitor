@@ -23,6 +23,11 @@ tiers and a recent-request table — plus one-click launchers for the server's b
   - `■ Stop Basalt`  → `stop_basalt.bat` (runs hidden — `taskkill`, no "press any key" window)
   - `⚡ Bench`        → `run_bench.bat`
   - `◧ OpenCode`     → `opencode_basalt.bat`
+- **LAN / remote access** — the `⇄ LAN` button flips `server.host` between `127.0.0.1` and
+  `0.0.0.0` and restarts Basalt; footer chips show ready-to-copy **Tailscale / LAN URLs**
+  (`http://<ip>:8080/v1`).
+- **Model & concurrency insight** — MODALITY / VISION chips (input modalities + vision status),
+  a `×N PAR` badge and `SLOT n/total` readout for parallel requests.
 - **Industrial UI** — dark charcoal + amber, hazard stripes, rivets, Chakra Petch / Rajdhani /
   JetBrains Mono, canvas-drawn charts. Drag the window by its header.
 
@@ -80,6 +85,21 @@ The app is portable (no hard-coded paths). On launch it looks for Basalt next to
 The launcher buttons (Start / Stop / Bench / OpenCode) run the `.bat` files in that folder; they
 are disabled until a Basalt folder is set.
 
+## Using Basalt from other devices
+
+Basalt is already an OpenAI-compatible server — no proxy required.
+
+1. Press **⇄ LAN** in the monitor: it flips `server.host` to `0.0.0.0` and restarts Basalt
+   (allow it through Windows Firewall when prompted).
+2. The footer shows ready-to-use URLs — click one to copy it:
+   - **TS** — your Tailscale address; works from anywhere (encrypted mesh, no port forwarding);
+   - **LAN** — your local-network address.
+3. On any other device (Tailscale installed for the TS URL), point an OpenAI-compatible client
+   at `http://<ip>:8080/v1`.
+
+Set concurrency in `basalt_config.json` (`max-running`, e.g. `8`); the monitor then shows
+`SLOT n/8` in the status bar and a `×N PAR` badge while several requests run at once.
+
 ## How it works
 
 - **Backend (Rust / Tauri v2):** a background task polls `/metrics` and `/health` every second,
@@ -92,7 +112,8 @@ are disabled until a Basalt folder is set.
 ## Project layout
 
 ```
-src/main.rs          Tauri app: tray, monitor task, launcher + window commands
+src/main.rs          Tauri app: tray, monitor task, launcher + window + LAN/net-url commands
+src/installer.rs     download / extract / HF model fetch / config + bat generation
 frontend/            index.html, style.css, app.js, fonts.css, fonts/
 capabilities/        tauri capability (core:default)
 icons/               tray PNGs (ok/warn/bad) + app.ico / icon.ico

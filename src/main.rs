@@ -464,6 +464,119 @@ fn open_url(url: String) -> Result<(), String> {
     open_url_inner(&url)
 }
 
+/// Toggle Basalt LAN exposure (server.host 0.0.0.0 vs 127.0.0.1) and restart the server.
+#[tauri::command]
+fn set_lan(_app: AppHandle, state: tauri::State<'_, Shared>, enabled: bool) -> Result<String, String> {
+    let base = state.basalt_dir.lock().ok().and_then(|g| g.clone())
+        .ok_or_else(|| "Basalt folder not set".to_string())?;
+    let cfg_path = base.join("basalt_config.json");
+    let mut cfg: Value = std::fs::read_to_string(&cfg_path).ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .ok_or_else(|| "cannot read basalt_config.json".to_string())?;
+    cfg["server"]["host"] = json!(if enabled { "0.0.0.0" } else { "127.0.0.1" });
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+    let b = base.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = run_bat(&b, None, "stop_basalt.bat", true);
+        std::thread::sleep(Duration::from_millis(1200));
+        let _ = run_bat(&b, Some("Basalt"), "start_basalt.bat", false);
+    });
+    Ok(if enabled { "lan-on" } else { "lan-off" }.to_string())
+}
+
+/// One reachable network URL for the Basalt API (Tailscale / LAN / public).
+#[derive(Clone, Serialize)]
+struct NetUrl {
+    label: &'static str,
+    ip: String,
+    url: String,
+}
+
+fn octets(ip: &std::net::IpAddr) -> Vec<u32> {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.octets().iter().map(|&b| b as u32).collect(),
+        std::net::IpAddr::V6(_) => Vec::new(),
+    }
+}
+
+fn is_private_v4(o: &[u32]) -> bool {
+    o.len() == 4
+        && (o[0] == 10
+            || (o[0] == 192 && o[1] == 168)
+            || (o[0] == 172 && (16..=31).contains(&o[1])))
+}
+
+/// 100.64.0.0/10 — carrier-grade NAT, where Tailscale addresses live.
+fn is_cgnat_v4(o: &[u32]) -> bool {
+    o.len() == 4 && o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+#[tauri::command]
+fn get_net_urls(state: tauri::State<'_, Shared>) -> Vec<NetUrl> {
+    let port = state.basalt_dir.lock().ok()
+        .and_then(|g| g.as_ref().map(|d| read_server(d).1))
+        .unwrap_or(8080);
+    let mut out: Vec<NetUrl> = Vec::new();
+    let mut seen = [false; 3]; // 0=TS, 1=LAN, 2=WAN
+    let skip = ["vethernet", "hyper", "vmware", "virtualbox", "wsl", "loopback", "isatap", "pseudo"];
+    if let Ok(ifas) = local_ip_address::list_afinet_netifas() {
+        for (name, ip) in ifas {
+            if !ip.is_ipv4() || ip.is_loopback() {
+                continue;
+            }
+            let nl = name.to_lowercase();
+            if skip.iter().any(|s| nl.contains(s)) {
+                continue;
+            }
+            let o = octets(&ip);
+            let idx = if nl.contains("tailscale") || is_cgnat_v4(&o) {
+                0
+            } else if is_private_v4(&o) {
+                1
+            } else {
+                2
+            };
+            if seen[idx] {
+                continue;
+            }
+            seen[idx] = true;
+            let ip_s = ip.to_string();
+            out.push(NetUrl {
+                label: match idx {
+                    0 => "TS",
+                    1 => "LAN",
+                    _ => "WAN",
+                },
+                url: format!("http://{ip_s}:{port}/v1"),
+                ip: ip_s,
+            });
+        }
+    }
+    out.sort_by_key(|u| match u.label {
+        "TS" => 0,
+        "LAN" => 1,
+        _ => 2,
+    });
+    out
+}
+
+/// Copy text to the Windows clipboard via clip.exe (stdin, no extra window).
+#[tauri::command]
+fn copy_text(text: String) -> Result<(), String> {
+    use std::io::Write;
+    let mut c = std::process::Command::new("clip");
+    c.stdin(std::process::Stdio::piped());
+    #[cfg(windows)]
+    c.creation_flags(CREATE_NO_WINDOW);
+    let mut child = c.spawn().map_err(|e| format!("clip: {e}"))?;
+    if let Some(mut si) = child.stdin.take() {
+        let _ = si.write_all(text.as_bytes());
+    }
+    let _ = child.wait();
+    Ok(())
+}
+
 #[tauri::command]
 fn install_opencode() -> Result<String, String> {
     if has_cmd("node") && has_cmd("npm") {
@@ -531,7 +644,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             launch_bat, hide_window, exit_app, get_state, start_window_drag,
             get_setup, get_models, point_to_dir, start_install, cancel_install,
-            install_opencode, open_url
+            install_opencode, open_url, set_lan, get_net_urls, copy_text
         ])
         .setup(|app| {
             let handle = app.handle().clone();

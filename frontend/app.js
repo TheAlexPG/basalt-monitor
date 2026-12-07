@@ -266,6 +266,9 @@ function bindData(d, h) {
   for (const r of reqs) { off += r.drafts_offered || 0; acc += r.drafts_accepted || 0; }
   txt('#cDraft', off ? (acc / off * 100).toFixed(1) + '%' : '—');
   txt('#cDraftLen', r0 && r0.draft_len != null ? r0.draft_len.toFixed(2) : '—');
+  const modal = (d.models && d.models[0] && d.models[0].architecture && d.models[0].architecture.input_modalities) || [];
+  txt('#cModal', modal.length ? modal.join('+') : '—');
+  txt('#cVision', h && h.images != null ? (h.images ? 'ON' : 'OFF') : '—');
 
   /* cache */
   const prompt = totals.prompt || 0, reused = totals.reused || 0;
@@ -339,11 +342,12 @@ function applyPhase(d, h) {
   }
   const lv = (d && d.live) || {};
   const slots = lv.slots || {};
+  const running = (d && d.engine && d.engine.running) || 0;
   if (status === 'gen') {
     const ph = lv.phase ? String(lv.phase).toUpperCase() : 'GENERATING';
-    txt('#phase', `${ph}${lv.generated ? ' · ' + fmtInt(lv.generated) + ' TOK' : ''}`);
+    txt('#phase', `${ph}${lv.generated ? ' · ' + fmtInt(lv.generated) + ' TOK' : ''}${running > 1 ? ' · ×' + running + ' PAR' : ''}`);
   } else {
-    txt('#phase', `QUEUE ${lv.queued || 0} · SLOT ${slots.active || 0}/${slots.total || 0}`);
+    txt('#phase', `QUEUE ${lv.queued || 0} · SLOT ${slots.active || 0}/${slots.total || 0}${running > 0 ? ' · RUN ' + running : ''}`);
   }
 }
 
@@ -360,10 +364,13 @@ function render(p) {
   if (p.server) {
     serverAddr = `${p.server.host}:${p.server.port}`;
     txt('#footAddr', `http://${serverAddr}`);
+    txt('#lLanF', p.server.host || '—');
+    $('#lLan').classList.toggle('lanon', p.server.host === '0.0.0.0');
   }
   currentBasaltDir = p.basalt_dir || null;
   if (!currentBasaltDir) showOnboarding(); else hideOnboarding();
   if (p.install) renderInstall(p.install);
+  renderNet();
   applyStatus();
   updateLauncherStates();
   if (p.data) bindData(p.data, p.health);
@@ -452,6 +459,14 @@ $('#lOpencode').addEventListener('click', async () => {
   }
   try { await invoke('launch_bat', { which: 'opencode' }); toast(LAUNCH_MSG.opencode); }
   catch (e) { toast('помилка запуску: ' + e); }
+});
+$('#lLan').addEventListener('click', async () => {
+  const on = lastPayload && lastPayload.server && lastPayload.server.host === '0.0.0.0';
+  const next = !on;
+  try {
+    await invoke('set_lan', { enabled: next });
+    toast(next ? 'LAN ON — Basalt рестартує (host 0.0.0.0)' : 'LAN OFF — Basalt рестартує (host 127.0.0.1)');
+  } catch (e) { toast('помилка LAN: ' + e); }
 });
 
 /* ---------- onboarding ---------- */
@@ -582,11 +597,39 @@ document.querySelector('.titlebar').addEventListener('mousedown', (e) => {
   invoke('start_window_drag').catch(() => {});
 });
 
+/* ---------- network urls (TS / LAN chips, click = copy) ---------- */
+let netUrls = [];
+let lastNetKey = '';
+async function loadNetUrls() {
+  try { netUrls = (await invoke('get_net_urls')) || []; } catch (e) { netUrls = []; }
+  lastNetKey = '';
+  renderNet();
+}
+function renderNet() {
+  const host = (lastPayload && lastPayload.server && lastPayload.server.host) || '';
+  const lanOn = host === '0.0.0.0';
+  const key = netUrls.map(u => u.label + u.ip).join('|') + '#' + lanOn;
+  if (key === lastNetKey) return;
+  lastNetKey = key;
+  $('#netRow').innerHTML = netUrls.map(u =>
+    `<span class="netchip${u.label === 'TS' ? ' ts' : ''}${lanOn ? '' : ' off'}" data-url="${u.url}" title="${lanOn ? 'Клік — скопіювати ' + u.url : 'LAN вимкнено — увімкни ⇄ LAN, щоб URL працював'}">${u.label} <b>${u.ip}</b> ⧉</span>`
+  ).join('');
+}
+$('#netRow').addEventListener('click', async (ev) => {
+  const chip = ev.target.closest('.netchip');
+  if (!chip || !chip.dataset.url) return;
+  try {
+    await invoke('copy_text', { text: chip.dataset.url });
+    toast('скопійовано: ' + chip.dataset.url);
+  } catch (e) { toast('помилка копіювання: ' + e); }
+});
+
 /* ---------- resize / init ---------- */
 new ResizeObserver(() => { drawChart(); drawSpark(); }).observe(document.body);
 
 applyStatus();
 drawChart(); drawSpark();
+loadNetUrls();
 async function poll() {
   try {
     const s = await invoke('get_state');
