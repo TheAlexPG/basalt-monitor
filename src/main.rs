@@ -40,6 +40,7 @@ pub struct ModelInfo {
 
 pub const MODELS: &[ModelInfo] = &[
     ModelInfo { id: "qwen4-35b",     name: "Qwen4-35B-A3B",        repo: "jesdga/Qwen4-35B-A3B-Basalt",                 file: "Qwen4-35B-A3B-NVFP4.basalt",            size: 34_384_266_513,  ctx: 1_048_576, note: "recommended · 1M ctx" },
+    ModelInfo { id: "qwen4-35b-abl", name: "Qwen4-35B-A3B abliterated", repo: "SC117/Qwen4-35B-A3B-abliterated-Basalt",  file: "Qwen4-35B-A3B-abliterated-NVFP4.basalt", size: 34_384_266_513, ctx: 1_048_576, note: "uncensored · 1M ctx" },
     ModelInfo { id: "qwen38-27b",    name: "Qwen3.8-27B",          repo: "jesdga/Qwen3.8-27B-Basalt",                   file: "Qwen3.8-27B-QUASAR-NVFP4.basalt",      size: 21_149_505_930,  ctx: 262_144,   note: "262K ctx" },
     ModelInfo { id: "qwen36-35b",    name: "Qwen3.6-35B-A3B",      repo: "jesdga/Qwen3.6-35B-A3B-Basalt",               file: "Qwen3.6-35B-A3B-NVFP4.basalt",         size: 22_642_604_981,  ctx: 262_144,   note: "262K ctx" },
     ModelInfo { id: "inkling2-mini", name: "Inkling 2 Mini",       repo: "jesdga/Inkling-2-Mini-Basalt",                file: "Inkling-2-Mini-NVFP4-MX8.basalt",     size: 19_606_374_189,  ctx: 1_048_576, note: "1M ctx" },
@@ -122,11 +123,12 @@ fn has_basalt_exe(dir: &Path) -> bool {
     false
 }
 
-fn check_basalt_contents(dir: &Path) -> (bool, bool, bool) {
+fn check_basalt_contents(dir: &Path) -> (bool, bool, bool, bool) {
     (
         has_basalt_exe(dir),
         dir.join("basalt_config.json").exists(),
         dir.join("start_basalt.bat").exists() && dir.join("stop_basalt.bat").exists(),
+        dir.join("basalt.ps1").exists() && dir.join("basalt-launch.json").exists(),
     )
 }
 
@@ -210,6 +212,66 @@ fn read_server(base: &Path) -> (String, u16) {
         .unwrap_or_else(|| ("127.0.0.1".to_string(), 8080))
 }
 
+/// API key from api_key.txt next to the basalt config (None when absent/empty).
+/// Attached to /v1/* calls so the monitor keeps working when the server runs with a key.
+fn read_api_key(base: &Option<PathBuf>) -> Option<String> {
+    let dir = base.as_ref()?;
+    let s = std::fs::read_to_string(dir.join("api_key.txt")).ok()?;
+    let t = s.trim().to_string();
+    if t.is_empty() { None } else { Some(t) }
+}
+
+fn file_stem(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// Models configured in basalt_config.json: alias (or file stem), path, existence, ctx.
+fn read_config_models(dir: &Path) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Ok(s) = std::fs::read_to_string(dir.join("basalt_config.json")) else { return out };
+    let Ok(v) = serde_json::from_str::<Value>(&s) else { return out };
+    let Some(arr) = v.get("models").and_then(|m| m.as_array()) else { return out };
+    for m in arr {
+        let file = m.get("model").and_then(|x| x.as_str()).unwrap_or("");
+        let stem = file_stem(file);
+        let name = m
+            .get("alias")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or(stem);
+        out.push(json!({
+            "name": name,
+            "file": file,
+            "exists": Path::new(file).exists(),
+            "ctx": m.get("max-context").and_then(|x| x.as_u64()),
+        }));
+    }
+    out
+}
+
+/// Merge live /v1/models entries into the config list under "live" (null when unknown).
+fn merge_live_models(config_models: &mut [Value], api_models: Option<&Value>) {
+    let live: Vec<&Value> = api_models
+        .and_then(|m| m.get("data"))
+        .and_then(|d| d.as_array())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    let id_of = |m: &Value| m.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let one_to_one = live.len() == 1 && config_models.len() == 1;
+    for c in config_models.iter_mut() {
+        let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        let stem = c.get("file").and_then(|x| x.as_str()).map(file_stem).unwrap_or_default();
+        let found = live
+            .iter()
+            .find(|m| id_of(*m) == name || (!stem.is_empty() && id_of(*m) == stem));
+        let found = found.or_else(|| if one_to_one { live.first() } else { None });
+        c["live"] = found.copied().cloned().unwrap_or(Value::Null);
+    }
+}
+
 // ============================ window / tray helpers ============================
 fn toggle_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -248,9 +310,53 @@ fn run_bat(base: &Path, _title: Option<&str>, bat: &str, hidden: bool) -> Result
     Ok(())
 }
 
+/// Run a launcher action: through basalt.ps1 when the config-driven launcher exists
+/// (all settings in basalt-launch.json), else through the classic .bat wrappers.
+fn run_launcher(base: &Path, which: &str, hidden: bool) -> Result<(), String> {
+    if !matches!(which, "start" | "stop" | "bench" | "opencode") {
+        return Err(format!("unknown launcher: {which}"));
+    }
+    let ps1 = base.join("basalt.ps1");
+    if ps1.exists() {
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.current_dir(base);
+        cmd.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            ps1.to_str().unwrap_or("basalt.ps1"),
+            which,
+        ]);
+        // Visible launches get their own console (the ps1 opens the server window
+        // there too); hidden ones run silently and we wait for the exit code.
+        #[cfg(windows)]
+        cmd.creation_flags(if hidden { CREATE_NO_WINDOW } else { CREATE_NEW_CONSOLE });
+        if hidden {
+            let out = cmd.output().map_err(|e| format!("powershell: {e}"))?;
+            let code = out.status.code().unwrap_or(-1);
+            // 128 = taskkill "process not found" — fine for stop
+            if !out.status.success() && !(which == "stop" && code == 128) {
+                return Err(format!("basalt.ps1 {which} exited with code {code}"));
+            }
+        } else {
+            cmd.spawn().map_err(|e| format!("powershell: {e}"))?;
+        }
+        return Ok(());
+    }
+    // Fallback: the classic batch wrappers (never modified, only executed).
+    let (title, bat) = match which {
+        "start" => (Some("Basalt"), "start_basalt.bat"),
+        "stop" => (None, "stop_basalt.bat"),
+        "bench" => (Some("Bench"), "run_bench.bat"),
+        _ => (Some("OpenCode"), "opencode_basalt.bat"),
+    };
+    run_bat(base, title, bat, hidden)
+}
+
 fn do_stop(base: PathBuf) {
     tauri::async_runtime::spawn_blocking(move || {
-        let _ = run_bat(&base, None, "stop_basalt.bat", true);
+        let _ = run_launcher(&base, "stop", true);
     });
 }
 
@@ -343,6 +449,24 @@ fn spawn_monitor(app: AppHandle) {
                     health = r.json::<Value>().await.ok();
                 }
             }
+            let mut api_models: Option<Value> = None;
+            {
+                let models_url = format!("http://{host}:{port}/v1/models");
+                let mut mreq = client.get(&models_url);
+                if let Some(k) = read_api_key(&bd) {
+                    mreq = mreq.header("Authorization", format!("Bearer {k}"));
+                }
+                if let Ok(r) = mreq.send().await {
+                    if r.status().is_success() {
+                        api_models = r.json::<Value>().await.ok();
+                    }
+                }
+            }
+            let mut config_models: Vec<Value> = Vec::new();
+            if let Some(d) = &bd {
+                config_models = read_config_models(d);
+                merge_live_models(&mut config_models, api_models.as_ref());
+            }
             let status = derive_status(metrics.as_ref(), health.as_ref());
             if status != last_status {
                 last_status = status.to_string();
@@ -352,6 +476,7 @@ fn spawn_monitor(app: AppHandle) {
                 "status": status,
                 "data": metrics,
                 "health": health,
+                "config_models": config_models,
                 "server": { "host": host.as_str(), "port": port },
             });
             let st = app.state::<Shared>();
@@ -386,7 +511,8 @@ fn get_state(app: AppHandle) -> Value {
 #[tauri::command]
 fn get_setup(state: tauri::State<'_, Shared>) -> Value {
     let bd = state.basalt_dir.lock().ok().and_then(|g| g.clone());
-    let (has_exe, has_config, has_bats) = bd.as_ref().map(|d| check_basalt_contents(d)).unwrap_or((false, false, false));
+    let (has_exe, has_config, has_bats, has_launcher) =
+        bd.as_ref().map(|d| check_basalt_contents(d)).unwrap_or((false, false, false, false));
     let (gpu_name, gpu_blackwell) = check_gpu();
     let probe = bd.clone().or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
     let disk_free = probe.as_ref().and_then(|d| check_disk_free(d));
@@ -398,6 +524,7 @@ fn get_setup(state: tauri::State<'_, Shared>) -> Value {
         "basalt_dir": bd.as_ref().map(|p| p.to_string_lossy().to_string()),
         "basalt_found": bd.is_some(),
         "has_exe": has_exe, "has_config": has_config, "has_bats": has_bats,
+        "has_launcher": has_launcher,
         "gpu_name": gpu_name, "gpu_blackwell": gpu_blackwell,
         "disk_free": disk_free,
         "opencode_found": opencode, "node_found": node,
@@ -419,12 +546,17 @@ fn point_to_dir(app: AppHandle, state: tauri::State<'_, Shared>, path: String) -
     if !has_basalt_exe(&dir) {
         return Err("no basalt.exe found there (expected bin\\basalt.exe or basalt-v*\\bin\\basalt.exe)".to_string());
     }
-    let (_, has_config, has_bats) = check_basalt_contents(&dir);
+    let (_, has_config, has_bats, has_launcher) = check_basalt_contents(&dir);
     let mut bats_generated = false;
-    if !has_bats {
-        if let Some(folder) = installer::find_basalt_folder_name(&dir) {
-            installer::generate_bats_pub(&dir, &folder, "127.0.0.1", 8080, "Basalt")?;
+    let mut launcher_generated = false;
+    if let Some(folder) = installer::find_basalt_folder_name(&dir) {
+        if !has_bats {
+            installer::generate_bats_pub(&dir, &folder)?;
             bats_generated = true;
+        }
+        if !has_launcher {
+            installer::generate_launcher_pub(&dir, &folder)?;
+            launcher_generated = true;
         }
     }
     {
@@ -436,7 +568,7 @@ fn point_to_dir(app: AppHandle, state: tauri::State<'_, Shared>, path: String) -
         }
     }
     save_settings(app.clone());
-    Ok(json!({ "ok": true, "dir": dir.to_string_lossy().to_string(), "has_config": has_config, "bats_generated": bats_generated }))
+    Ok(json!({ "ok": true, "dir": dir.to_string_lossy().to_string(), "has_config": has_config, "bats_generated": bats_generated, "launcher_generated": launcher_generated }))
 }
 
 #[tauri::command]
@@ -486,9 +618,9 @@ fn set_lan(_app: AppHandle, state: tauri::State<'_, Shared>, enabled: bool) -> R
         .map_err(|e| e.to_string())?;
     let b = base.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _ = run_bat(&b, None, "stop_basalt.bat", true);
+        let _ = run_launcher(&b, "stop", true);
         std::thread::sleep(Duration::from_millis(1200));
-        let _ = run_bat(&b, Some("Basalt"), "start_basalt.bat", false);
+        let _ = run_launcher(&b, "start", false);
     });
     Ok(if enabled { "lan-on" } else { "lan-off" }.to_string())
 }
@@ -603,18 +735,52 @@ fn install_opencode() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn launch_bat(state: tauri::State<'_, Shared>, which: String) -> Result<String, String> {
+fn launch(state: tauri::State<'_, Shared>, which: String) -> Result<String, String> {
     let base = state.basalt_dir.lock().ok().and_then(|g| g.clone())
         .ok_or_else(|| "Basalt folder not set — run Setup first".to_string())?;
-    let (title, bat, hidden) = match which.as_str() {
-        "start" => (Some("Basalt"), "start_basalt.bat", false),
-        "stop" => (None, "stop_basalt.bat", true),
-        "bench" => (Some("Bench"), "run_bench.bat", false),
-        "opencode" => (Some("OpenCode"), "opencode_basalt.bat", false),
-        other => return Err(format!("unknown launcher: {other}")),
+    run_launcher(&base, &which, false)?;
+    Ok(which)
+}
+
+/// Switch the loaded model: POST /v1/load {"model": NAME}; the router swaps engines.
+#[tauri::command]
+async fn load_model(state: tauri::State<'_, Shared>, model: String) -> Result<Value, String> {
+    let (host, port, key) = {
+        let bd = state.basalt_dir.lock().ok().and_then(|g| g.clone());
+        let (h, p) = match &bd {
+            Some(d) => read_server(d),
+            None => ("127.0.0.1".to_string(), 8080u16),
+        };
+        (h, p, read_api_key(&bd))
     };
-    run_bat(&base, title, bat, hidden)?;
-    Ok(bat.to_string())
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = client
+        .post(format!("http://{host}:{port}/v1/load"))
+        .json(&json!({ "model": model }));
+    if let Some(k) = key {
+        req = req.header("Authorization", format!("Bearer {k}"));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("server unreachable: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !status.is_success() {
+        let detail = body
+            .pointer("/error/message")
+            .and_then(|x| x.as_str())
+            .or_else(|| body.get("error").and_then(|x| x.as_str()))
+            .unwrap_or("");
+        if detail.is_empty() {
+            return Err(format!("HTTP {}", status.as_u16()));
+        }
+        return Err(format!("HTTP {}: {detail}", status.as_u16()));
+    }
+    Ok(body)
 }
 
 #[tauri::command]
@@ -652,9 +818,9 @@ fn main() {
             cancel: Arc::new(AtomicBool::new(false)),
         })
         .invoke_handler(tauri::generate_handler![
-            launch_bat, hide_window, exit_app, get_state, start_window_drag,
+            launch, hide_window, exit_app, get_state, start_window_drag,
             get_setup, get_models, point_to_dir, start_install, cancel_install,
-            install_opencode, open_url, set_lan, get_net_urls, copy_text
+            install_opencode, open_url, set_lan, get_net_urls, copy_text, load_model
         ])
         .setup(|app| {
             let handle = app.handle().clone();

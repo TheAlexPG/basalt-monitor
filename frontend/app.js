@@ -371,6 +371,7 @@ function render(p) {
   if (!currentBasaltDir) showOnboarding(); else hideOnboarding();
   if (p.install) renderInstall(p.install);
   renderNet();
+  renderModels(p);
   applyStatus();
   updateLauncherStates();
   if (p.data) bindData(p.data, p.health);
@@ -407,11 +408,18 @@ let obVisible = false;
 let obLoaded = false;
 
 const LAUNCH_MSG = {
+  start: 'basalt.ps1 start — вікно сервера відкривається…',
+  stop: 'basalt.ps1 stop — taskkill /F /T /IM basalt.exe',
+  bench: 'basalt.ps1 bench — консоль бенчмарку · результати в bench\\results.json',
+  opencode: 'basalt.ps1 opencode — сервер + OpenCode у вікні термінала',
+};
+const LAUNCH_MSG_BAT = {
   start: 'start_basalt.bat — вікно сервера відкривається…',
   stop: 'stop_basalt.bat — taskkill /F /T /IM basalt.exe',
   bench: 'run_bench.bat — консоль бенчмарку · результати в bench\\results.json',
   opencode: 'opencode_basalt.bat — сервер + OpenCode у вікні термінала',
 };
+const launchMsg = w => ((setupInfo && setupInfo.has_launcher) ? LAUNCH_MSG : LAUNCH_MSG_BAT)[w];
 
 function setDis(id, on) { $(id).classList.toggle('dis', on); }
 
@@ -420,6 +428,15 @@ function updateLauncherStates() {
   setDis('#lStart', noBasalt || status !== 'off');
   setDis('#lStop', noBasalt || status === 'off');
   setDis('#lBench', noBasalt || status === 'off' || status === 'load');
+  const viaPs1 = setupInfo ? setupInfo.has_launcher : false;
+  if (setupInfo) {
+    $('#lStart .f').textContent = viaPs1 ? 'basalt.ps1 start' : 'start_basalt.bat';
+    $('#lStop .f').textContent = viaPs1 ? 'basalt.ps1 stop' : 'stop_basalt.bat';
+    $('#lBench .f').textContent = viaPs1 ? 'basalt.ps1 bench' : 'run_bench.bat';
+    $('#lStart').title = viaPs1
+      ? 'Запускає сервер через basalt.ps1 (налаштування: basalt-launch.json)'
+      : 'Opens the server window (start_basalt.bat)';
+  }
   const oc = $('#lOpencode');
   const ocInstalled = setupInfo ? setupInfo.opencode_found : true;
   if (!ocInstalled) {
@@ -433,7 +450,7 @@ function updateLauncherStates() {
     oc.dataset.mode = 'launch';
     oc.querySelector('.ic').textContent = '◧';
     oc.querySelector('.t').textContent = 'OpenCode';
-    oc.querySelector('.f').textContent = 'opencode_basalt.bat';
+    oc.querySelector('.f').textContent = viaPs1 ? 'basalt.ps1 opencode' : 'opencode_basalt.bat';
     oc.title = 'Starts the server if needed, then OpenCode';
     setDis('#lOpencode', noBasalt);
   }
@@ -443,7 +460,7 @@ function updateLauncherStates() {
 for (const [id, which] of [['#lStart', 'start'], ['#lStop', 'stop'], ['#lBench', 'bench']]) {
   $(id).addEventListener('click', async () => {
     if ($(id).classList.contains('dis')) return;
-    try { await invoke('launch_bat', { which }); toast(LAUNCH_MSG[which]); }
+    try { await invoke('launch', { which }); toast(launchMsg(which)); }
     catch (e) { toast('помилка запуску: ' + e); }
   });
 }
@@ -457,7 +474,7 @@ $('#lOpencode').addEventListener('click', async () => {
     } catch (e) { toast('помилка: ' + e); }
     return;
   }
-  try { await invoke('launch_bat', { which: 'opencode' }); toast(LAUNCH_MSG.opencode); }
+  try { await invoke('launch', { which: 'opencode' }); toast(launchMsg('opencode')); }
   catch (e) { toast('помилка запуску: ' + e); }
 });
 $('#lLan').addEventListener('click', async () => {
@@ -624,12 +641,57 @@ $('#netRow').addEventListener('click', async (ev) => {
   } catch (e) { toast('помилка копіювання: ' + e); }
 });
 
+/* ---------- model picker (basalt_config.json + live /v1/models) ---------- */
+let currentModels = [];
+let lastModelKey = '';
+function renderModels(p) {
+  const row = $('#modelRow');
+  const wrap = $('#mChips');
+  const models = p.config_models || [];
+  currentModels = models;
+  if (!models.length) { row.style.display = 'none'; return; }
+  row.style.display = 'flex';
+  const key = status + '|' + models.map(m => {
+    const st = m.live ? ((m.live.status && m.live.status.value) || (m.live.asleep ? 'asleep' : '?')) : 'offline';
+    return m.name + ':' + st + ':' + (m.exists ? 1 : 0);
+  }).join(',');
+  if (key === lastModelKey) return;
+  lastModelKey = key;
+  wrap.innerHTML = models.map((m, i) => {
+    let st = 'offline';
+    if (m.live) st = (m.live.status && m.live.status.value) || (m.live.asleep ? 'asleep' : 'unknown');
+    const loaded = st === 'loaded';
+    const dot = loaded ? 'loaded'
+      : (st === 'loading' || st === 'starting') ? 'loading'
+      : st === 'failed' ? 'failed'
+      : st === 'asleep' ? 'asleep' : '';
+    const ctx = (m.live && m.live.meta && m.live.meta.n_ctx) || m.ctx || 0;
+    const ctxTxt = ctx >= 1048576 ? (ctx / 1048576) + 'M' : ctx ? Math.round(ctx / 1024) + 'K' : '';
+    const tip = [m.file, 'статус: ' + st + (m.exists ? '' : ' · ФАЙЛ ВІДСУТНІЙ'), loaded ? 'ця модель завантажена' : 'клік — завантажити цю модель'].join('\n');
+    return `<span class="mchip${loaded ? ' loaded' : ''}${m.exists ? '' : ' missing'}" data-i="${i}" title="${tip}"><span class="dot ${dot}"></span>${m.name}${ctxTxt ? ` <span class="ctx">${ctxTxt}</span>` : ''}</span>`;
+  }).join('');
+}
+$('#mChips').addEventListener('click', async (ev) => {
+  const chip = ev.target.closest('.mchip');
+  if (!chip || chip.classList.contains('missing')) return;
+  const m = currentModels[+chip.dataset.i];
+  if (!m) return;
+  const st = m.live ? ((m.live.status && m.live.status.value) || '') : '';
+  if (st === 'loaded') { toast('модель уже завантажена: ' + m.name); return; }
+  if (status === 'off') { toast('сервер офлайн — спершу Start Basalt'); return; }
+  try {
+    toast('перемикаю на ' + m.name + '…');
+    await invoke('load_model', { model: m.name });
+  } catch (e) { toast('помилка перемикання: ' + e); }
+});
+
 /* ---------- resize / init ---------- */
 new ResizeObserver(() => { drawChart(); drawSpark(); }).observe(document.body);
 
 applyStatus();
 drawChart(); drawSpark();
 loadNetUrls();
+loadSetup(); // once at startup: launcher labels (ps1 vs bat) + onboarding data
 async function poll() {
   try {
     const s = await invoke('get_state');

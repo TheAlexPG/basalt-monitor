@@ -104,8 +104,9 @@ Set concurrency in `basalt_config.json` (`max-running`, e.g. `8`); the monitor t
 
 - **Backend (Rust / Tauri v2):** a background task polls `/metrics` and `/health` every second,
   derives the server state, updates the tray icon, and stores the latest snapshot. The frontend
-  pulls it via a `get_state` command; launcher buttons call `launch_bat`, which spawns the `.bat`
-  files (`cmd` with `CREATE_NO_WINDOW`; `stop` feeds `<nul` so the script's `pause` returns at once).
+  pulls it via a `get_state` command; launcher buttons call `launch`, which runs `basalt.ps1`
+  (config-driven, settings in `basalt-launch.json`) or falls back to the classic `.bat` wrappers.
+  The model chips call `load_model` → `POST /v1/load` to swap the loaded model without a restart.
 - **Frontend:** plain HTML/CSS/JS (no bundler), embedded into the `.exe`. Talks to Rust through
   `window.__TAURI_INTERNALS__.invoke`. Charts and gauges are drawn on `<canvas>` / SVG.
 

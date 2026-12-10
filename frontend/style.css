@@ -57,6 +57,22 @@ body{background:var(--bg);color:var(--text);font-family:'Rajdhani','Segoe UI',sa
 .fill.indet{width:100%!important;background:repeating-linear-gradient(-45deg,var(--hz-a) 0 8px,var(--hz-b) 8px 16px);animation:slides 0.9s linear infinite}
 @keyframes slides{to{background-position:32px 0}}
 
+/* ============ model picker ============ */
+.modelrow{flex:0 0 auto;display:flex;align-items:center;gap:9px;padding:7px 14px;background:rgba(0,0,0,.18);border-bottom:1px solid var(--line)}
+.mcap{font-family:'Chakra Petch',sans-serif;font-size:9px;font-weight:600;letter-spacing:.2em;color:var(--muted);flex:0 0 auto}
+.mchips{display:flex;gap:6px;flex-wrap:wrap;min-width:0}
+.mchip{display:inline-flex;align-items:center;gap:6px;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.02em;border:1px solid var(--line2);background:rgba(0,0,0,.3);color:var(--muted);padding:3px 9px;cursor:pointer;white-space:nowrap;transition:.15s}
+.mchip:hover{border-color:var(--accent);color:var(--text)}
+.mchip .dot{width:7px;height:7px;border-radius:50%;background:#3a3a40;flex:0 0 auto}
+.mchip .dot.loaded{background:var(--ok);box-shadow:0 0 6px var(--ok)}
+.mchip .dot.loading{background:var(--warn);box-shadow:0 0 6px var(--warn);animation:ledpulse 1.1s infinite}
+.mchip .dot.failed{background:var(--bad);box-shadow:0 0 6px var(--bad)}
+.mchip .dot.asleep{background:var(--hex2);box-shadow:0 0 6px var(--hex2)}
+.mchip.loaded{border-color:var(--accent);color:var(--text);background:rgba(255,171,46,.07)}
+.mchip .ctx{font-size:8.5px;color:var(--muted)}
+.mchip.missing{opacity:.4;cursor:not-allowed}
+.mchip.missing:hover{border-color:var(--line2);color:var(--muted)}
+
 /* ============ launcher ============ */
 .launch{flex:0 0 auto;display:flex;gap:6px;padding:10px 12px;align-items:stretch;
   background:linear-gradient(180deg,rgba(255,176,32,.05),rgba(0,0,0,.15)),var(--panel);
