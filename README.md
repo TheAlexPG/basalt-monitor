@@ -107,6 +107,9 @@ Set concurrency in `basalt_config.json` (`max-running`, e.g. `8`); the monitor t
   pulls it via a `get_state` command; launcher buttons call `launch`, which runs `basalt.ps1`
   (config-driven, settings in `basalt-launch.json`) or falls back to the classic `.bat` wrappers.
   The model chips call `load_model` → `POST /v1/load` to swap the loaded model without a restart.
+  While the server is offline a chip click starts it with that model (`basalt.ps1 start --model NAME`:
+  the server starts `--lazy` and loads the chosen model first, so there is no load-then-swap wait);
+  `▶ Start Basalt` asks for that choice when the config has several models.
 - **Frontend:** plain HTML/CSS/JS (no bundler), embedded into the `.exe`. Talks to Rust through
   `window.__TAURI_INTERNALS__.invoke`. Charts and gauges are drawn on `<canvas>` / SVG.
 

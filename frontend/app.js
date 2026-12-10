@@ -460,6 +460,12 @@ function updateLauncherStates() {
 for (const [id, which] of [['#lStart', 'start'], ['#lStop', 'stop'], ['#lBench', 'bench']]) {
   $(id).addEventListener('click', async () => {
     if ($(id).classList.contains('dis')) return;
+    // several models: choose first, so the server loads the wanted one straight away
+    if (which === 'start' && canPickStartModel()) {
+      setPickMode(true);
+      toast('обери модель для запуску ↑');
+      return;
+    }
     try { await invoke('launch', { which }); toast(launchMsg(which)); }
     catch (e) { toast('помилка запуску: ' + e); }
   });
@@ -644,6 +650,12 @@ $('#netRow').addEventListener('click', async (ev) => {
 /* ---------- model picker (basalt_config.json + live /v1/models) ---------- */
 let currentModels = [];
 let lastModelKey = '';
+/* Start with a chosen model needs basalt.ps1 (--model) and 2+ usable models. */
+function canPickStartModel() {
+  return !!(setupInfo && setupInfo.has_launcher)
+    && currentModels.filter(m => m.exists).length > 1;
+}
+function setPickMode(on) { $('#modelRow').classList.toggle('pick', on); }
 function renderModels(p) {
   const row = $('#modelRow');
   const wrap = $('#mChips');
@@ -657,6 +669,8 @@ function renderModels(p) {
   }).join(',');
   if (key === lastModelKey) return;
   lastModelKey = key;
+  if (status !== 'off') setPickMode(false);
+  const offline = status === 'off';
   wrap.innerHTML = models.map((m, i) => {
     let st = 'offline';
     if (m.live) st = (m.live.status && m.live.status.value) || (m.live.asleep ? 'asleep' : 'unknown');
@@ -667,7 +681,7 @@ function renderModels(p) {
       : st === 'asleep' ? 'asleep' : '';
     const ctx = (m.live && m.live.meta && m.live.meta.n_ctx) || m.ctx || 0;
     const ctxTxt = ctx >= 1048576 ? (ctx / 1048576) + 'M' : ctx ? Math.round(ctx / 1024) + 'K' : '';
-    const tip = [m.file, 'статус: ' + st + (m.exists ? '' : ' · ФАЙЛ ВІДСУТНІЙ'), loaded ? 'ця модель завантажена' : 'клік — завантажити цю модель'].join('\n');
+    const tip = [m.file, 'статус: ' + st + (m.exists ? '' : ' · ФАЙЛ ВІДСУТНІЙ'), loaded ? 'ця модель завантажена' : offline ? 'клік — запустити сервер одразу з цією моделлю' : 'клік — завантажити цю модель'].join('\n');
     return `<span class="mchip${loaded ? ' loaded' : ''}${m.exists ? '' : ' missing'}" data-i="${i}" title="${tip}"><span class="dot ${dot}"></span>${m.name}${ctxTxt ? ` <span class="ctx">${ctxTxt}</span>` : ''}</span>`;
   }).join('');
 }
@@ -678,7 +692,16 @@ $('#mChips').addEventListener('click', async (ev) => {
   if (!m) return;
   const st = m.live ? ((m.live.status && m.live.status.value) || '') : '';
   if (st === 'loaded') { toast('модель уже завантажена: ' + m.name); return; }
-  if (status === 'off') { toast('сервер офлайн — спершу Start Basalt'); return; }
+  if (status === 'off') {
+    // offline: start the server with this model as its first (and only) load
+    if (!(setupInfo && setupInfo.has_launcher)) { toast('сервер офлайн — спершу Start Basalt'); return; }
+    setPickMode(false);
+    try {
+      await invoke('launch', { which: 'start', model: m.name });
+      toast('запускаю сервер з ' + m.name + '…');
+    } catch (e) { toast('помилка запуску: ' + e); }
+    return;
+  }
   try {
     toast('перемикаю на ' + m.name + '…');
     await invoke('load_model', { model: m.name });

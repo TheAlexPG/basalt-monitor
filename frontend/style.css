@@ -72,6 +72,9 @@ body{background:var(--bg);color:var(--text);font-family:'Rajdhani','Segoe UI',sa
 .mchip .ctx{font-size:8.5px;color:var(--muted)}
 .mchip.missing{opacity:.4;cursor:not-allowed}
 .mchip.missing:hover{border-color:var(--line2);color:var(--muted)}
+/* Start pressed with several models: the row asks for a choice */
+.modelrow.pick .mcap{color:var(--accent)}
+.modelrow.pick .mchip:not(.missing){border-color:var(--accent);color:var(--text);animation:ledpulse 1.1s infinite}
 
 /* ============ launcher ============ */
 .launch{flex:0 0 auto;display:flex;gap:6px;padding:10px 12px;align-items:stretch;

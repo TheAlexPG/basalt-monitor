@@ -215,6 +215,8 @@ const PS1_TEMPLATE: &str = r##"# basalt.ps1 - config-driven launcher for the Bas
 # Usage:
 #   .\basalt.ps1                                same as: start
 #   .\basalt.ps1 start [--key|--no-key] [basalt serve args...]
+#       --model <name>   load THIS model first (not the first config entry)
+#       --pick           ask which model to load (menu) when there are several
 #   .\basalt.ps1 stop                           taskkill /F /T /IM basalt.exe
 #   .\basalt.ps1 restart [--key|--no-key] [args...]
 #   .\basalt.ps1 status                         health of the running server
@@ -309,27 +311,97 @@ function Get-AuthHeaders {
 function Split-Invocation {
     param([string[]]$Items, [bool]$DefaultKey)
     $useKey = $DefaultKey
+    $model = ""
+    $pick = $false
+    $takeModel = $false
     $positional = New-Object System.Collections.Generic.List[string]
     foreach ($it in $Items) {
-        if ($it -eq "--key") { $useKey = $true }
+        if ($takeModel) { $model = $it; $takeModel = $false }
+        elseif ($it -eq "--key") { $useKey = $true }
         elseif ($it -eq "--no-key") { $useKey = $false }
+        elseif ($it -eq "--pick") { $pick = $true }
+        elseif ($it -eq "--model") { $takeModel = $true }
+        elseif ($it -like "--model=*") { $model = $it.Substring(8) }
         else { $positional.Add($it) }
     }
-    return [pscustomobject]@{ useKey = $useKey; positional = $positional.ToArray() }
+    return [pscustomobject]@{ useKey = $useKey; model = $model; pick = $pick; positional = $positional.ToArray() }
+}
+
+# Names of the models in the server config (alias, else the file stem).
+function Get-ConfigModelNames {
+    $names = @()
+    if (Test-Path $confPath) {
+        try {
+            $j = Get-Content $confPath -Raw | ConvertFrom-Json
+            foreach ($entry in $j.models) {
+                $n = $entry.alias
+                if (-not $n) { $n = [System.IO.Path]::GetFileNameWithoutExtension([string]$entry.model) }
+                $names += [string]$n
+            }
+        } catch { }
+    }
+    return ,$names
+}
+
+# Menu: which model to load first. Returns "" when there is nothing to choose.
+function Select-StartModel {
+    $names = Get-ConfigModelNames
+    if ($names.Count -lt 2) { return "" }
+    Write-Host "Which model to load?"
+    for ($i = 0; $i -lt $names.Count; $i++) { Write-Host ("  {0}) {1}" -f ($i + 1), $names[$i]) }
+    while ($true) {
+        $ans = Read-Host "number [1]"
+        if (-not $ans) { return $names[0] }
+        $n = 0
+        if ([int]::TryParse($ans, [ref]$n) -and $n -ge 1 -and $n -le $names.Count) { return $names[$n - 1] }
+    }
+}
+
+# The model name as the config spells it; "" (after printing the list) when unknown.
+function Resolve-ModelName {
+    param([string]$Name)
+    $names = Get-ConfigModelNames
+    foreach ($n in $names) { if ($n -ieq $Name) { return $n } }
+    Write-Host "ERROR: no model '$Name' in $($cfg.server_config). Configured: $($names -join ', ')"
+    return ""
+}
+
+# Wait until the freshly started server answers, then ask it to load $Name.
+function Wait-AndLoadModel {
+    param([string]$Name)
+    $base = Get-ServerBase
+    Write-Host "waiting for the server to come up..."
+    for ($i = 0; $i -lt 120; $i++) {
+        Start-Sleep -Milliseconds 500
+        if (Get-Health $base) { return (Switch-Model -Name $Name) }
+    }
+    Write-Host "ERROR: the server did not answer at $base - see the server window."
+    return 1
 }
 
 function Start-ServerWindow {
-    param([bool]$UseKey, [string[]]$Extra)
+    param([bool]$UseKey, [string[]]$Extra, [string]$Model = "")
     if (-not (Test-Path $exe)) {
         Write-Host "ERROR: basalt.exe not found: $exe"
         return 1
     }
+    if ($Model) {
+        $Model = Resolve-ModelName -Name $Model
+        if (-not $Model) { return 1 }
+    }
     $h = Get-Health (Get-ServerBase)
     if ($h) {
+        if ($Model -and $h.model -ne $Model) {
+            Write-Host "basalt is already running ($($h.model)) - switching to $Model."
+            return (Switch-Model -Name $Model)
+        }
         Write-Host "basalt is already running ($($h.model), loaded=$($h.loaded)) - nothing to do."
         return 0
     }
     $line = "`"$exe`" serve --config `"$confPath`""
+    # --lazy: the server comes up with nothing loaded, so the chosen model is the
+    # first (and only) load instead of loading the first config entry and swapping.
+    if ($Model) { $line += " --lazy" }
     if ($UseKey) { $line += " --api-key-file `"$keyFile`"" }
     foreach ($a in $cfg.extra_args) { $line += " `"$a`"" }
     foreach ($a in $Extra)          { $line += " `"$a`"" }
@@ -337,8 +409,17 @@ function Start-ServerWindow {
     # runs verbatim in a fresh console; `pause` keeps the window after the server exits.
     $inner = "title $($cfg.title) & cd /d `"$basaltDir`" & $line & pause"
     Start-Process -FilePath $env:ComSpec -ArgumentList "/S", "/c", $inner -WorkingDirectory $root
-    Write-Host "started: basalt serve (key=$UseKey, config=$($cfg.server_config), extra=$($Extra -join ' '))"
+    Write-Host "started: basalt serve (key=$UseKey, config=$($cfg.server_config), model=$Model, extra=$($Extra -join ' '))"
+    if ($Model) { return (Wait-AndLoadModel -Name $Model) }
     return 0
+}
+
+# start/restart: --model wins, --pick asks, otherwise the server's default (first entry).
+function Get-StartModel {
+    param($Inv)
+    if ($Inv.model) { return $Inv.model }
+    if ($Inv.pick)  { return (Select-StartModel) }
+    return ""
 }
 
 function Stop-Server {
@@ -407,6 +488,13 @@ function Switch-Model {
         if ($r) { Write-Host ($r | ConvertTo-Json -Depth 5 -Compress) }
         return 0
     } catch {
+        # the request can outlive its timeout while the weights load: not a failure
+        # when the server says it is loading (or already serving) that model.
+        $h = Get-Health $base
+        if ($h -and $h.model -eq $Name -and ($h.loading -or $h.loaded)) {
+            Write-Host "loading: $Name (the server keeps going - watch its window)"
+            return 0
+        }
         Write-Host "ERROR: load request failed: $_"
         return 1
     }
@@ -505,7 +593,7 @@ if ($known -notcontains $cmd) {
 switch ($cmd) {
     "start" {
         $inv = Split-Invocation -Items $Rest -DefaultKey $cfg.api_enabled
-        exit (Start-ServerWindow -UseKey $inv.useKey -Extra $inv.positional)
+        exit (Start-ServerWindow -UseKey $inv.useKey -Extra $inv.positional -Model (Get-StartModel $inv))
     }
     "stop" {
         exit (Stop-Server)
@@ -514,7 +602,7 @@ switch ($cmd) {
         $inv = Split-Invocation -Items $Rest -DefaultKey $cfg.api_enabled
         Stop-Server | Out-Null
         Start-Sleep -Milliseconds 1500
-        exit (Start-ServerWindow -UseKey $inv.useKey -Extra $inv.positional)
+        exit (Start-ServerWindow -UseKey $inv.useKey -Extra $inv.positional -Model (Get-StartModel $inv))
     }
     "status" {
         exit (Show-Status)
@@ -544,10 +632,11 @@ switch ($cmd) {
         exit $code
     }
     "help" {
-        Get-Content $MyInvocation.MyCommand.Path -TotalCount 31 | Write-Host
+        Get-Content $MyInvocation.MyCommand.Path -TotalCount 33| Write-Host
         exit 0
     }
-}"##;
+}
+"##;
 
 fn generate_launcher(dir: &Path, folder: &str, title: &str) -> Result<(), String> {
     std::fs::write(dir.join("basalt.ps1"), PS1_TEMPLATE).map_err(|e| e.to_string())?;
@@ -567,8 +656,8 @@ fn generate_launcher(dir: &Path, folder: &str, title: &str) -> Result<(), String
 
 /// Thin .bat wrappers: all logic and settings live in basalt.ps1 + basalt-launch.json.
 fn generate_bats(dir: &Path) -> Result<(), String> {
-    let start = "@echo off\r\nrem Thin wrapper - all settings live in basalt-launch.json, logic in basalt.ps1.\r\nrem Starts the Basalt server in its own window; extra flags pass through.\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0basalt.ps1\" start %*\r\nif errorlevel 1 pause\r\n";
-    let start_key = "@echo off\r\nrem Thin wrapper - same as start_basalt.bat but forces the API key ON for this run.\r\nrem Key lives in api_key.txt (path: api_key.file in basalt-launch.json).\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0basalt.ps1\" start --key %*\r\nif errorlevel 1 pause\r\n";
+    let start = "@echo off\r\nrem Thin wrapper - all settings live in basalt-launch.json, logic in basalt.ps1.\r\nrem Starts the Basalt server in its own window; extra flags pass through.\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0basalt.ps1\" start --pick %*\r\nif errorlevel 1 pause\r\n";
+    let start_key = "@echo off\r\nrem Thin wrapper - same as start_basalt.bat but forces the API key ON for this run.\r\nrem Key lives in api_key.txt (path: api_key.file in basalt-launch.json).\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0basalt.ps1\" start --key --pick %*\r\nif errorlevel 1 pause\r\n";
     let stop = "@echo off\r\nrem Thin wrapper - stop = taskkill /F /T /IM basalt.exe (logic in basalt.ps1).\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0basalt.ps1\" stop\r\nif errorlevel 1 pause\r\n";
     let oc = "@echo off\r\nrem Thin wrapper - starts the server if it is not running yet (settings in basalt-launch.json),\r\nrem waits for the model to load, then opens OpenCode in the folder you run this from (or %1).\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0basalt.ps1\" opencode %*\r\nif errorlevel 1 pause\r\n";
     let oc_key = "@echo off\r\nrem Thin wrapper - same as opencode_basalt.bat but forces the API key ON for the server.\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0basalt.ps1\" opencode --key %*\r\nif errorlevel 1 pause\r\n";

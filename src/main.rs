@@ -312,7 +312,7 @@ fn run_bat(base: &Path, _title: Option<&str>, bat: &str, hidden: bool) -> Result
 
 /// Run a launcher action: through basalt.ps1 when the config-driven launcher exists
 /// (all settings in basalt-launch.json), else through the classic .bat wrappers.
-fn run_launcher(base: &Path, which: &str, hidden: bool) -> Result<(), String> {
+fn run_launcher(base: &Path, which: &str, hidden: bool, extra: &[&str]) -> Result<(), String> {
     if !matches!(which, "start" | "stop" | "bench" | "opencode") {
         return Err(format!("unknown launcher: {which}"));
     }
@@ -328,6 +328,7 @@ fn run_launcher(base: &Path, which: &str, hidden: bool) -> Result<(), String> {
             ps1.to_str().unwrap_or("basalt.ps1"),
             which,
         ]);
+        cmd.args(extra);
         // Visible launches get their own console (the ps1 opens the server window
         // there too); hidden ones run silently and we wait for the exit code.
         #[cfg(windows)]
@@ -356,7 +357,7 @@ fn run_launcher(base: &Path, which: &str, hidden: bool) -> Result<(), String> {
 
 fn do_stop(base: PathBuf) {
     tauri::async_runtime::spawn_blocking(move || {
-        let _ = run_launcher(&base, "stop", true);
+        let _ = run_launcher(&base, "stop", true, &[]);
     });
 }
 
@@ -618,9 +619,9 @@ fn set_lan(_app: AppHandle, state: tauri::State<'_, Shared>, enabled: bool) -> R
         .map_err(|e| e.to_string())?;
     let b = base.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _ = run_launcher(&b, "stop", true);
+        let _ = run_launcher(&b, "stop", true, &[]);
         std::thread::sleep(Duration::from_millis(1200));
-        let _ = run_launcher(&b, "start", false);
+        let _ = run_launcher(&b, "start", false, &[]);
     });
     Ok(if enabled { "lan-on" } else { "lan-off" }.to_string())
 }
@@ -735,10 +736,18 @@ fn install_opencode() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn launch(state: tauri::State<'_, Shared>, which: String) -> Result<String, String> {
+fn launch(state: tauri::State<'_, Shared>, which: String, model: Option<String>) -> Result<String, String> {
     let base = state.basalt_dir.lock().ok().and_then(|g| g.clone())
         .ok_or_else(|| "Basalt folder not set — run Setup first".to_string())?;
-    run_launcher(&base, &which, false)?;
+    // start with a chosen model: basalt.ps1 starts the server unloaded (--lazy) and
+    // loads that model first, instead of the first config entry.
+    let model = model.unwrap_or_default();
+    let extra: Vec<&str> = if which == "start" && !model.is_empty() {
+        vec!["--model", model.as_str()]
+    } else {
+        Vec::new()
+    };
+    run_launcher(&base, &which, false, &extra)?;
     Ok(which)
 }
 
