@@ -11,12 +11,47 @@ use std::os::windows::process::CommandExt;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const GH_LATEST: &str = "https://api.github.com/repos/jesdga95/basalt/releases/latest";
+/// Used only when the GitHub API cannot be reached during a fresh install.
+const FALLBACK_TAG: &str = "v0.9.0";
 
-fn set_prog(app: &AppHandle, stage: &str, msg: &str, dl: u64, total: u64, speed: f64, eta: u64) {
-    let st = app.state::<crate::Shared>();
-    let res = st.install.lock();
-    if let Ok(mut g) = res {
-        *g = crate::InstallProgress {
+/// Where progress goes: the onboarding installer, the engine updater, or stdout (CLI mode).
+#[derive(Clone)]
+pub enum Sink {
+    Install(AppHandle),
+    Update(AppHandle),
+    Cli,
+}
+
+impl Sink {
+    fn set(&self, p: crate::InstallProgress) {
+        match self {
+            Sink::Install(app) => {
+                let st = app.state::<crate::Shared>();
+                let res = st.install.lock();
+                if let Ok(mut g) = res {
+                    *g = p;
+                }
+            }
+            Sink::Update(app) => {
+                let st = app.state::<crate::Shared>();
+                let res = st.update.lock();
+                if let Ok(mut g) = res {
+                    *g = p;
+                }
+            }
+            Sink::Cli => {
+                use std::io::Write;
+                let mut line = format!("[{}] {}", p.stage, p.error.as_deref().unwrap_or(&p.msg));
+                if p.total > 0 {
+                    line += &format!(" {:.1}/{:.1} MB", p.downloaded as f64 / 1e6, p.total as f64 / 1e6);
+                }
+                let _ = writeln!(std::io::stdout(), "{line}");
+            }
+        }
+    }
+
+    fn prog(&self, stage: &str, msg: &str, dl: u64, total: u64, speed: f64, eta: u64) {
+        self.set(crate::InstallProgress {
             active: true,
             stage: stage.to_string(),
             msg: msg.to_string(),
@@ -25,29 +60,91 @@ fn set_prog(app: &AppHandle, stage: &str, msg: &str, dl: u64, total: u64, speed:
             speed,
             eta,
             error: None,
-        };
+        });
+    }
+
+    fn step(&self, stage: &str, msg: &str) {
+        self.prog(stage, msg, 0, 0, 0.0, 0);
+    }
+
+    fn err(&self, e: String) {
+        self.set(crate::InstallProgress {
+            stage: "error".to_string(),
+            error: Some(e),
+            ..Default::default()
+        });
+    }
+
+    fn done(&self, msg: &str) {
+        self.set(crate::InstallProgress {
+            stage: "done".to_string(),
+            msg: msg.to_string(),
+            ..Default::default()
+        });
+    }
+
+    fn idle(&self) {
+        self.set(crate::InstallProgress::default());
     }
 }
 
-fn set_err(app: &AppHandle, e: String) {
-    let st = app.state::<crate::Shared>();
-    let res = st.install.lock();
-    if let Ok(mut g) = res {
-        g.active = false;
-        g.stage = "error".to_string();
-        g.error = Some(e);
+fn hidden(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut c = std::process::Command::new(program);
+    #[cfg(windows)]
+    c.creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
+/// Last few lines of a command's output, for error messages.
+fn tail(out: &std::process::Output) -> String {
+    let mut s = String::from_utf8_lossy(&out.stderr).to_string();
+    s.push_str(&String::from_utf8_lossy(&out.stdout));
+    let lines: Vec<&str> = s.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    let from = lines.len().saturating_sub(4);
+    lines[from..].join(" | ")
+}
+
+/// JSON file as a Value; tolerates the UTF-8 BOM that Windows PowerShell writes.
+fn read_json(path: &Path) -> Option<Value> {
+    let s = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()
+}
+
+/// (major, minor, patch) from "v0.9.0" or "basalt-v0.9.0-windows-x64".
+pub fn parse_ver(s: &str) -> Option<(u32, u32, u32)> {
+    let i = s.find('v')?;
+    let rest = &s[i + 1..];
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+    let mut it = rest[..end].split('.').filter(|p| !p.is_empty()).map(|p| p.parse::<u32>().ok());
+    Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
+}
+
+fn ver_str(v: (u32, u32, u32)) -> String {
+    format!("v{}.{}.{}", v.0, v.1, v.2)
+}
+
+pub struct Release {
+    pub tag: String,
+    pub zip_name: String,
+    pub zip_url: String,
+    /// From the release's release.json, when it ships one.
+    pub sha256: Option<String>,
+    pub min_driver: Option<u64>,
+}
+
+fn fallback_release() -> Release {
+    Release {
+        tag: FALLBACK_TAG.to_string(),
+        zip_name: format!("basalt-{FALLBACK_TAG}-windows-x64.zip"),
+        zip_url: format!(
+            "https://github.com/jesdga95/basalt/releases/download/{FALLBACK_TAG}/basalt-{FALLBACK_TAG}-windows-x64.zip"
+        ),
+        sha256: None,
+        min_driver: None,
     }
 }
 
-fn set_idle(app: &AppHandle) {
-    let st = app.state::<crate::Shared>();
-    let res = st.install.lock();
-    if let Ok(mut g) = res {
-        *g = crate::InstallProgress::default();
-    }
-}
-
-async fn latest_release(client: &reqwest::Client) -> Result<(String, String), String> {
+async fn latest_release(client: &reqwest::Client) -> Result<Release, String> {
     let resp = client
         .get(GH_LATEST)
         .header(reqwest::header::USER_AGENT, "basalt-monitor")
@@ -55,28 +152,54 @@ async fn latest_release(client: &reqwest::Client) -> Result<(String, String), St
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API: HTTP {}", resp.status().as_u16()));
+    }
     let json: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let tag = json["tag_name"].as_str().unwrap_or("v0.7.1").to_string();
-    let url = json["assets"]
-        .as_array()
-        .and_then(|a| {
-            a.iter().find(|x| {
-                x["name"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("windows-x64.zip")
-            })
-        })
-        .and_then(|x| x["browser_download_url"].as_str())
-        .map(|s| s.to_string());
-    Ok((
-        tag.clone(),
-        url.unwrap_or_else(|| {
-            format!(
-                "https://github.com/jesdga95/basalt/releases/download/{tag}/basalt-{tag}-windows-x64.zip"
-            )
-        }),
-    ))
+    let tag = json["tag_name"].as_str().ok_or("GitHub API: no tag_name")?.to_string();
+    let assets = json["assets"].as_array().cloned().unwrap_or_default();
+    let name_of = |x: &Value| x["name"].as_str().unwrap_or("").to_string();
+    let url_of = |x: &Value| x["browser_download_url"].as_str().map(|s| s.to_string());
+
+    let zip = assets.iter().find(|x| name_of(x).contains("windows-x64.zip"));
+    let zip_name = zip.map(name_of).unwrap_or_else(|| format!("basalt-{tag}-windows-x64.zip"));
+    let zip_url = zip.and_then(url_of).unwrap_or_else(|| {
+        format!("https://github.com/jesdga95/basalt/releases/download/{tag}/{zip_name}")
+    });
+
+    // release.json (newer releases): sha256 per asset + the minimum NVIDIA driver branch
+    let mut sha256 = None;
+    let mut min_driver = None;
+    if let Some(meta_url) = assets.iter().find(|x| name_of(x) == "release.json").and_then(url_of) {
+        if let Ok(r) = client.get(&meta_url).send().await {
+            if let Ok(meta) = r.json::<Value>().await {
+                min_driver = meta["min_driver"].as_u64();
+                sha256 = meta["assets"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(zip_name.as_str())))
+                    .and_then(|x| x["sha256"].as_str())
+                    .map(|s| s.to_lowercase());
+            }
+        }
+    }
+    Ok(Release { tag, zip_name, zip_url, sha256, min_driver })
+}
+
+fn sha256_file(path: &Path) -> Option<String> {
+    let cmd = format!("(Get-FileHash -Algorithm SHA256 -LiteralPath '{}').Hash", path.display());
+    let out = hidden("powershell").args(["-NoProfile", "-Command", &cmd]).output().ok()?;
+    let h = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
+    if h.len() == 64 { Some(h) } else { None }
+}
+
+/// Major version of the installed NVIDIA driver ("616.92" -> 616).
+fn driver_major() -> Option<u64> {
+    let out = hidden("nvidia-smi")
+        .args(["--query-gpu=driver_version", "--format=csv,noheader"])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).to_string();
+    s.lines().next()?.trim().split('.').next()?.parse().ok()
 }
 
 /// Stream-download `url` to `dest`, resuming from an existing partial file.
@@ -85,7 +208,7 @@ async fn download(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
-    app: &AppHandle,
+    sink: &Sink,
     stage: &str,
     label: &str,
     cancel: &Arc<AtomicBool>,
@@ -98,6 +221,13 @@ async fn download(
         req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
     }
     let mut resp = req.send().await.map_err(|e| e.to_string())?;
+    // 416 on a resume = the file on disk is already complete
+    if existing > 0 && resp.status().as_u16() == 416 {
+        return Ok(existing);
+    }
+    if !resp.status().is_success() {
+        return Err(format!("download {label}: HTTP {}", resp.status().as_u16()));
+    }
     let partial = resp.status().as_u16() == 206;
     let cl = resp.content_length().unwrap_or(0);
     let grand_total = if partial { existing + cl } else { cl };
@@ -116,7 +246,7 @@ async fn download(
     let mut downloaded = if partial { existing } else { 0 };
     let mut last = Instant::now();
     let mut last_bytes = downloaded;
-    set_prog(app, stage, &format!("Downloading {label}…"), downloaded, grand_total, 0.0, 0);
+    sink.prog(stage, &format!("Downloading {label}…"), downloaded, grand_total, 0.0, 0);
 
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         if cancel.load(Ordering::Relaxed) {
@@ -134,7 +264,7 @@ async fn download(
             } else {
                 0
             };
-            set_prog(app, stage, &format!("Downloading {label}…"), downloaded, grand_total, speed, eta);
+            sink.prog(stage, &format!("Downloading {label}…"), downloaded, grand_total, speed, eta);
             last = now;
             last_bytes = downloaded;
         }
@@ -149,11 +279,10 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
         zip.display(),
         dest.display()
     );
-    let mut c = std::process::Command::new("powershell");
-    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd]);
-    #[cfg(windows)]
-    c.creation_flags(CREATE_NO_WINDOW);
-    let status = c.status().map_err(|e| e.to_string())?;
+    let status = hidden("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
+        .status()
+        .map_err(|e| e.to_string())?;
     if status.success() {
         Ok(())
     } else {
@@ -161,14 +290,20 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
     }
 }
 
+/// The `basalt-v*` engine folder in `dest`; the newest version when there are several
+/// (an engine update leaves the previous folder in place).
 fn find_basalt_folder(dest: &Path) -> Option<PathBuf> {
     std::fs::read_dir(dest).ok()?.flatten()
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
         .map(|e| e.path())
-        .find(|p| {
+        .filter(|p| {
             p.file_name()
                 .map(|n| n.to_string_lossy().starts_with("basalt-v"))
                 .unwrap_or(false)
+        })
+        .max_by_key(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            (p.join("bin").join("basalt.exe").exists(), parse_ver(&name).unwrap_or((0, 0, 0)))
         })
 }
 
@@ -675,10 +810,11 @@ fn generate_bats(dir: &Path) -> Result<(), String> {
 
 pub async fn run_install(app: AppHandle, model_id: String, dir: PathBuf, cancel: Arc<AtomicBool>) {
     cancel.store(false, Ordering::Relaxed);
+    let sink = Sink::Install(app.clone());
     let model = match crate::MODELS.iter().find(|m| m.id == model_id) {
         Some(m) => m,
         None => {
-            set_err(&app, "unknown model".to_string());
+            sink.err("unknown model".to_string());
             return;
         }
     };
@@ -686,13 +822,13 @@ pub async fn run_install(app: AppHandle, model_id: String, dir: PathBuf, cancel:
     let client = match reqwest::Client::builder().user_agent("basalt-monitor").build() {
         Ok(c) => c,
         Err(e) => {
-            set_err(&app, format!("http client: {e}"));
+            sink.err(format!("http client: {e}"));
             return;
         }
     };
 
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        set_err(&app, format!("create dir: {e}"));
+        sink.err(format!("create dir: {e}"));
         return;
     }
 
@@ -700,38 +836,33 @@ pub async fn run_install(app: AppHandle, model_id: String, dir: PathBuf, cancel:
     let need = model.size + 3_000_000_000;
     if let Some(free) = crate::check_disk_free(&dir) {
         if free < need {
-            set_err(&app, format!("not enough disk space: need ~{} GB, free ~{} GB", need / 1_000_000_000, free / 1_000_000_000));
+            sink.err(format!("not enough disk space: need ~{} GB, free ~{} GB", need / 1_000_000_000, free / 1_000_000_000));
             return;
         }
     }
 
     // 1. release
-    set_prog(&app, "release", "Fetching latest release…", 0, 0, 0.0, 0);
-    let (tag, zip_url) = latest_release(&client).await.unwrap_or_else(|_| {
-        (
-            "v0.7.1".to_string(),
-            "https://github.com/jesdga95/basalt/releases/download/v0.7.1/basalt-v0.7.1-windows-x64.zip".to_string(),
-        )
-    });
+    sink.prog("release", "Fetching latest release…", 0, 0, 0.0, 0);
+    let rel = latest_release(&client).await.unwrap_or_else(|_| fallback_release());
 
-    let zip_path = dir.join("_release.zip");
-    if let Err(e) = download(&client, &zip_url, &zip_path, &app, "release", &format!("Basalt {tag}"), &cancel).await {
-        if e == "cancelled" { set_idle(&app); return; }
-        set_err(&app, e);
+    let zip_path = dir.join(format!("_{}", rel.zip_name));
+    if let Err(e) = fetch_release_zip(&client, &rel, &zip_path, &sink, &cancel).await {
+        if e == "cancelled" { sink.idle(); return; }
+        sink.err(e);
         return;
     }
 
     // 2. extract
-    set_prog(&app, "extract", "Extracting Basalt…", 0, 0, 0.0, 0);
+    sink.prog("extract", "Extracting Basalt…", 0, 0, 0.0, 0);
     if let Err(e) = extract_zip(&zip_path, &dir) {
-        set_err(&app, e);
+        sink.err(e);
         return;
     }
     let _ = std::fs::remove_file(&zip_path);
     let basalt_folder = match find_basalt_folder(&dir) {
         Some(f) => f,
         None => {
-            set_err(&app, "basalt folder not found after extraction".to_string());
+            sink.err("basalt folder not found after extraction".to_string());
             return;
         }
     };
@@ -746,25 +877,25 @@ pub async fn run_install(app: AppHandle, model_id: String, dir: PathBuf, cancel:
     let model_path = models_dir.join(&model.file);
     let hf_url = format!("https://huggingface.co/{}/resolve/main/{}", model.repo, model.file);
     let label = format!("{} ({} GB)", model.name, model.size as f64 / 1e9);
-    if let Err(e) = download(&client, &hf_url, &model_path, &app, "model", &label, &cancel).await {
-        if e == "cancelled" { set_idle(&app); return; }
-        set_err(&app, e);
+    if let Err(e) = download(&client, &hf_url, &model_path, &sink, "model", &label, &cancel).await {
+        if e == "cancelled" { sink.idle(); return; }
+        sink.err(e);
         return;
     }
 
     // 4. config + launcher (ps1 + launch.json) + bat wrappers
-    set_prog(&app, "config", "Generating config and launcher files…", 0, 0, 0.0, 0);
+    sink.prog("config", "Generating config and launcher files…", 0, 0, 0.0, 0);
     let (host, port) = ("127.0.0.1".to_string(), 8080u16);
     if let Err(e) = generate_config(&dir, &model_path, model.ctx, &host, port, &model.name) {
-        set_err(&app, e);
+        sink.err(e);
         return;
     }
     if let Err(e) = generate_launcher(&dir, &folder_name, &format!("Basalt - {}", model.name)) {
-        set_err(&app, e);
+        sink.err(e);
         return;
     }
     if let Err(e) = generate_bats(&dir) {
-        set_err(&app, e);
+        sink.err(e);
         return;
     }
 
@@ -779,5 +910,308 @@ pub async fn run_install(app: AppHandle, model_id: String, dir: PathBuf, cancel:
         }
         crate::save_settings(app.clone());
     }
-    set_prog(&app, "done", "Install complete — Basalt is ready", 0, 0, 0.0, 0);
+    sink.prog("done", "Install complete — Basalt is ready", 0, 0, 0.0, 0);
+}
+
+// ============================ engine update ============================
+
+/// Download the release zip (resumable) and check it against release.json's sha256.
+async fn fetch_release_zip(
+    client: &reqwest::Client,
+    rel: &Release,
+    zip_path: &Path,
+    sink: &Sink,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    download(client, &rel.zip_url, zip_path, sink, "release", &format!("Basalt {}", rel.tag), cancel).await?;
+    if let Some(want) = &rel.sha256 {
+        sink.step("verify", "Verifying the download…");
+        match sha256_file(zip_path) {
+            Some(got) if &got == want => {}
+            Some(got) => {
+                let _ = std::fs::remove_file(zip_path);
+                return Err(format!("checksum mismatch for {} (got {got}) — download removed, try again", rel.zip_name));
+            }
+            None => return Err("could not compute the download's checksum".to_string()),
+        }
+    }
+    Ok(())
+}
+
+/// Folder name of the engine the launcher uses now (basalt-launch.json), else the newest `basalt-v*`.
+pub fn current_engine(dir: &Path) -> Option<String> {
+    if let Some(v) = read_json(&dir.join("basalt-launch.json")) {
+        if let Some(f) = v["basalt_dir"].as_str() {
+            if dir.join(f).join("bin").join("basalt.exe").exists() {
+                return Some(f.to_string());
+            }
+        }
+    }
+    find_basalt_folder_name(dir)
+}
+
+fn engine_version(folder: &str) -> Option<(u32, u32, u32)> {
+    let name = Path::new(folder).file_name().map(|n| n.to_string_lossy().to_string())?;
+    parse_ver(&name)
+}
+
+/// Installed vs latest engine. Never fails: a network error comes back as "error".
+pub async fn check_update(dir: &Path) -> Value {
+    let cur = current_engine(dir).as_deref().and_then(engine_version);
+    let mut out = json!({
+        "current": cur.map(ver_str),
+        "latest": Value::Null,
+        "available": false,
+        "error": Value::Null,
+    });
+    let client = match reqwest::Client::builder()
+        .user_agent("basalt-monitor")
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            out["error"] = json!(e.to_string());
+            return out;
+        }
+    };
+    match latest_release(&client).await {
+        Ok(rel) => {
+            let latest = parse_ver(&rel.tag);
+            out["available"] = json!(match (cur, latest) {
+                (Some(c), Some(l)) => l > c,
+                (None, Some(_)) => true,
+                _ => false,
+            });
+            out["latest"] = json!(rel.tag);
+        }
+        Err(e) => out["error"] = json!(e),
+    }
+    out
+}
+
+/// Pinned server dependencies: requirements.txt, else pyproject.toml's `dependencies = [...]`.
+fn python_requirements(engine: &Path) -> Vec<String> {
+    let clean = |l: &str| l.split('#').next().unwrap_or("").trim().to_string();
+    if let Ok(s) = std::fs::read_to_string(engine.join("requirements.txt")) {
+        return s.lines().map(clean).filter(|l| !l.is_empty()).collect();
+    }
+    let Ok(s) = std::fs::read_to_string(engine.join("pyproject.toml")) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in s.lines() {
+        let t = line.trim();
+        if !inside {
+            inside = t.starts_with("dependencies") && t.contains('[') && !t.contains(']');
+            continue;
+        }
+        if t.starts_with(']') {
+            break;
+        }
+        if let Some(dep) = t.split('"').nth(1) {
+            out.push(dep.to_string());
+        }
+    }
+    out
+}
+
+/// Make the server's `.venv` in the new engine folder: `uv sync` (what Basalt documents),
+/// else a plain venv + pip with the pinned packages.
+fn setup_python_env(engine: &Path, old_engine: Option<&Path>) -> Result<(), String> {
+    let mut notes: Vec<String> = Vec::new();
+    if engine.join("uv.lock").exists() && crate::has_cmd("uv") {
+        match hidden("uv").arg("sync").current_dir(engine).output() {
+            Ok(o) if o.status.success() => return Ok(()),
+            Ok(o) => notes.push(format!("uv sync: {}", tail(&o))),
+            Err(e) => notes.push(format!("uv: {e}")),
+        }
+    }
+    let deps = python_requirements(engine);
+    if deps.is_empty() {
+        notes.push("no requirements.txt / pyproject.toml dependencies found".to_string());
+        return Err(format!("python environment: {}", notes.join(" ; ")));
+    }
+    let venv = engine.join(".venv");
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(old) = old_engine {
+        let p = old.join(".venv").join("Scripts").join("python.exe");
+        if p.exists() {
+            bases.push(p);
+        }
+    }
+    bases.push(PathBuf::from("python"));
+    bases.push(PathBuf::from("py"));
+    let mut made = false;
+    for b in &bases {
+        match hidden(b).args(["-m", "venv", "--clear"]).arg(&venv).output() {
+            Ok(o) if o.status.success() => {
+                made = true;
+                break;
+            }
+            Ok(o) => notes.push(format!("{} -m venv: {}", b.display(), tail(&o))),
+            Err(e) => notes.push(format!("{}: {e}", b.display())),
+        }
+    }
+    if !made {
+        return Err(format!(
+            "python environment: {} — install uv (https://docs.astral.sh/uv) or Python 3.12+ and retry",
+            notes.join(" ; ")
+        ));
+    }
+    let py = venv.join("Scripts").join("python.exe");
+    match hidden(&py)
+        .args(["-m", "pip", "install", "--disable-pip-version-check"])
+        .args(&deps)
+        .current_dir(engine)
+        .output()
+    {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!("pip install: {}", tail(&o))),
+        Err(e) => Err(format!("pip: {e}")),
+    }
+}
+
+/// DLLs the release zip does not carry (cuBLAS 13, FFmpeg): take them from the old engine's bin.
+fn carry_over_dlls(old_bin: &Path, new_bin: &Path) -> Result<usize, String> {
+    let mut n = 0;
+    let Ok(entries) = std::fs::read_dir(old_bin) else { return Ok(0) };
+    for e in entries.flatten() {
+        let p = e.path();
+        let is_dll = p.extension().map(|x| x.to_string_lossy().eq_ignore_ascii_case("dll")).unwrap_or(false);
+        let Some(name) = p.file_name() else { continue };
+        let dest = new_bin.join(name);
+        if is_dll && !dest.exists() {
+            std::fs::copy(&p, &dest).map_err(|e| format!("copy {}: {e}", p.display()))?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// `basalt config check FILE` with the new engine: Some(errors) when it refuses the config.
+/// Reads the file only — no server, no model load, no GPU.
+fn config_refused(engine: &Path, config: &Path) -> Option<String> {
+    if !config.exists() {
+        return None;
+    }
+    let out = hidden(engine.join("bin").join("basalt.exe"))
+        .args(["config", "check"])
+        .arg(config)
+        .current_dir(engine)
+        .output()
+        .ok()?;
+    // 0 = fine, 1 = errors, 2 = could not be checked (older engines have no such command)
+    if out.status.code() == Some(1) { Some(tail(&out)) } else { None }
+}
+
+/// Point the launcher at `folder` (basalt-launch.json keeps every other setting).
+fn switch_engine(dir: &Path, folder: &str) -> Result<(), String> {
+    let path = dir.join("basalt-launch.json");
+    if path.exists() {
+        let mut v = read_json(&path).ok_or("basalt-launch.json is not valid JSON — fix it and retry")?;
+        v["basalt_dir"] = json!(folder);
+        return std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default())
+            .map_err(|e| e.to_string());
+    }
+    generate_launcher(dir, folder, "Basalt")?;
+    if !dir.join("start_basalt.bat").exists() {
+        generate_bats(dir)?;
+    }
+    Ok(())
+}
+
+/// Update the Basalt engine to the latest release. The new version is unpacked beside the
+/// old one and the launcher is switched only when everything is ready, so a failed or
+/// cancelled update leaves the working setup untouched; the old folder stays for rollback.
+/// A running server is not interrupted — it picks the new engine up at its next start.
+pub async fn run_update(sink: Sink, dir: PathBuf, cancel: Arc<AtomicBool>) -> bool {
+    cancel.store(false, Ordering::Relaxed);
+    match update_inner(&sink, &dir, &cancel).await {
+        Ok(msg) => {
+            sink.done(&msg);
+            true
+        }
+        Err(e) if e == "cancelled" => {
+            sink.idle();
+            false
+        }
+        Err(e) => {
+            sink.err(e);
+            false
+        }
+    }
+}
+
+async fn update_inner(sink: &Sink, dir: &Path, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    sink.step("check", "Checking the latest Basalt release…");
+    let client = reqwest::Client::builder()
+        .user_agent("basalt-monitor")
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let rel = latest_release(&client).await?;
+    let latest = parse_ver(&rel.tag).ok_or_else(|| format!("unexpected release tag {}", rel.tag))?;
+    let old_folder = current_engine(dir);
+    let cur = old_folder.as_deref().and_then(engine_version);
+    if let Some(c) = cur {
+        if latest <= c {
+            return Ok(format!("Basalt {} is already the latest", ver_str(c)));
+        }
+    }
+    if let (Some(min), Some(have)) = (rel.min_driver, driver_major()) {
+        if have < min {
+            return Err(format!(
+                "Basalt {} needs an NVIDIA driver of the R{min} branch or newer (installed: {have}) — update the driver first",
+                rel.tag
+            ));
+        }
+    }
+    if let Some(free) = crate::check_disk_free(dir) {
+        if free < 3_000_000_000 {
+            return Err(format!("not enough disk space: need ~3 GB, free ~{:.1} GB", free as f64 / 1e9));
+        }
+    }
+
+    let zip_path = dir.join(format!("_{}", rel.zip_name));
+    fetch_release_zip(&client, &rel, &zip_path, sink, cancel).await?;
+
+    sink.step("extract", &format!("Extracting Basalt {}…", rel.tag));
+    extract_zip(&zip_path, dir)?;
+    let folder = rel.zip_name.trim_end_matches(".zip").to_string();
+    let engine = dir.join(&folder);
+    if !engine.join("bin").join("basalt.exe").exists() {
+        return Err(format!("{folder}\\bin\\basalt.exe not found after extraction"));
+    }
+    let _ = std::fs::remove_file(&zip_path);
+
+    let old_engine = old_folder.as_ref().map(|f| dir.join(f));
+    if let Some(old) = &old_engine {
+        sink.step("deps", "Carrying over cuBLAS / FFmpeg DLLs…");
+        carry_over_dlls(&old.join("bin"), &engine.join("bin"))?;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
+
+    sink.step("python", "Setting up the server's Python environment…");
+    let (eng, old) = (engine.clone(), old_engine.clone());
+    tauri::async_runtime::spawn_blocking(move || setup_python_env(&eng, old.as_deref()))
+        .await
+        .map_err(|e| e.to_string())??;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
+
+    sink.step("config", "Checking basalt_config.json against the new engine…");
+    if let Some(errors) = config_refused(&engine, &dir.join("basalt_config.json")) {
+        return Err(format!(
+            "Basalt {} refuses basalt_config.json, the launcher still uses the old engine: {errors}",
+            rel.tag
+        ));
+    }
+
+    switch_engine(dir, &folder)?;
+    Ok(match cur {
+        Some(c) => format!("Basalt {} installed (was {}) — restart the server to use it", rel.tag, ver_str(c)),
+        None => format!("Basalt {} installed — restart the server to use it", rel.tag),
+    })
 }

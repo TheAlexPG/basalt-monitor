@@ -95,6 +95,14 @@ body{background:var(--bg);color:var(--text);font-family:'Rajdhani','Segoe UI',sa
 .lbtn.danger .ic{color:var(--bad)}
 .lbtn.danger:hover{border-color:var(--bad);box-shadow:0 0 12px rgba(255,83,64,.3)}
 .lbtn.danger::after{background:var(--bad)}
+.lbtn.upd{border-color:var(--accent)}
+.lbtn.upd .f{color:var(--accent)}
+.lbtn.upd .ic{animation:ledpulse 1.4s infinite}
+.lbtn.busy .ic{display:inline-block;animation:updspin 1.1s linear infinite}
+@keyframes updspin{to{transform:rotate(360deg)}}
+#updbar.err{background:rgba(255,83,64,.08)}
+#updbar.err span{color:var(--bad);white-space:normal}
+#updbar.err .track{display:none}
 .lbtn.dis{opacity:.32;cursor:not-allowed}
 .lbtn.dis:hover{border-color:var(--line2);box-shadow:none}
 .lbtn.dis:hover::after{opacity:0}
@@ -243,3 +251,4 @@ select.ob-in{cursor:pointer}
 /* toast */
 .toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,14px);z-index:300;background:var(--panel2);border:1px solid var(--line2);border-left:3px solid var(--accent);padding:10px 16px;font-size:13px;font-family:'Rajdhani',sans-serif;opacity:0;pointer-events:none;transition:.3s;box-shadow:0 10px 30px rgba(0,0,0,.5);max-width:80vw}
 .toast.show{opacity:1;transform:translate(-50%,0)}
+#updbar.err{cursor:pointer}

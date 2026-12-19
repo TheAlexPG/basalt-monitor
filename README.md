@@ -19,10 +19,13 @@ tiers and a recent-request table — plus one-click launchers for the server's b
 - **System tray** — hexagon icon whose status dot changes colour (green / amber / red).
   - **Left click**: show / hide the window. **Right click**: menu — *Open · Stop Basalt · Exit*.
 - **Batch launchers** (the `.bat` files are never modified, only executed):
-  - `▶ Start Basalt` → `start_basalt.bat` (opens the server window)
-  - `■ Stop Basalt`  → `stop_basalt.bat` (runs hidden — `taskkill`, no "press any key" window)
-  - `⚡ Bench`        → `run_bench.bat`
-  - `◧ OpenCode`     → `opencode_basalt.bat`
+  - `▶ Start`    → `start_basalt.bat` (opens the server window)
+  - `■ Stop`     → `stop_basalt.bat` (runs hidden — `taskkill`, no "press any key" window)
+  - `⚡ Bench`    → `run_bench.bat`
+  - `◧ OpenCode` → `opencode_basalt.bat`
+- **Engine update** — the `⟳ Engine` button shows the installed Basalt version and lights up
+  (`v0.7.1 → v0.9.0`) when GitHub has a newer release; two clicks update it (see
+  [Updating the Basalt engine](#updating-the-basalt-engine)).
 - **LAN / remote access** — the `⇄ LAN` button flips `server.host` between `127.0.0.1` and
   `0.0.0.0` and restarts Basalt; footer chips show ready-to-copy **Tailscale / LAN URLs**
   (`http://<ip>:8080/v1`).
@@ -74,7 +77,7 @@ The app is portable (no hard-coded paths). On launch it looks for Basalt next to
     free disk, OpenCode, Node/npm;
   - **"I already have Basalt"** → type the folder path → *Connect* (validates `bin\basalt.exe`,
     generates the missing `.bat` launchers, saves the folder);
-  - **"Or install Basalt + a model"** → pick a model (11 choices, 14 GB – 428 GB), an install
+  - **"Or install Basalt + a model"** → pick a model (13 choices, 14 GB – 428 GB, including **Mistral 5 Nano**, which needs Basalt 0.9+), an install
     folder (default `%USERPROFILE%\Basalt`) → *Download & Install*. It fetches the latest Basalt
     release from GitHub, extracts it, downloads the model from Hugging Face with **resume + live
     progress + cancel**, then generates `basalt_config.json` and the `.bat` launchers.
@@ -84,6 +87,31 @@ The app is portable (no hard-coded paths). On launch it looks for Basalt next to
 
 The launcher buttons (Start / Stop / Bench / OpenCode) run the `.bat` files in that folder; they
 are disabled until a Basalt folder is set.
+
+## Updating the Basalt engine
+
+`⟳ Engine` checks `jesdga95/basalt` releases at start and every 6 hours. When a newer one exists the
+button shows `current → latest`; click it, then click again to confirm. The update:
+
+1. downloads the `windows-x64` zip (resumable) and verifies it against the release's `release.json` sha256;
+2. unpacks it **beside** the current engine folder (`basalt-vX.Y.Z-windows-x64`);
+3. copies the DLLs the zip does not carry (cuBLAS 13, FFmpeg) from the old `bin\`;
+4. makes the server's `.venv` — `uv sync` when [uv](https://docs.astral.sh/uv) is installed, else
+   `python -m venv` + `pip install` of the pinned packages;
+5. runs `basalt config check` on your `basalt_config.json` with the new engine;
+6. only then points `basalt-launch.json` (`basalt_dir`) at the new folder.
+
+Models and `basalt_config.json` are not touched, a running server keeps running (the new engine is
+used from its next start), and a failed update leaves the launcher on the old engine. The old folder
+stays in place: to roll back, set `basalt_dir` in `basalt-launch.json` back to it; delete it when
+you no longer need it.
+
+Headless, e.g. from a script (progress goes to stdout when it is redirected):
+
+```powershell
+.\basalt-monitor.exe --check-update  [basalt folder] | Out-String
+.\basalt-monitor.exe --update-engine [basalt folder] | Out-String
+```
 
 ## Using Basalt from other devices
 
@@ -117,7 +145,7 @@ Set concurrency in `basalt_config.json` (`max-running`, e.g. `8`); the monitor t
 
 ```
 src/main.rs          Tauri app: tray, monitor task, launcher + window + LAN/net-url commands
-src/installer.rs     download / extract / HF model fetch / config + bat generation
+src/installer.rs     download / extract / HF model fetch / config + bat generation / engine update
 frontend/            index.html, style.css, app.js, fonts.css, fonts/
 capabilities/        tauri capability (core:default)
 icons/               tray PNGs (ok/warn/bad) + app.ico / icon.ico

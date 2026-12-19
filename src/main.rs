@@ -39,6 +39,7 @@ pub struct ModelInfo {
 }
 
 pub const MODELS: &[ModelInfo] = &[
+    ModelInfo { id: "mistral5-nano", name: "Mistral 5 Nano",       repo: "jesdga/Mistral-5-Nano-Basalt",                file: "Mistral-5-Nano-Preview-MXFP4.basalt", size: 59_214_119_810,  ctx: 1_048_576, note: "95B · ~55 GiB RAM · Basalt 0.9+ · 1M ctx" },
     ModelInfo { id: "qwen4-35b",     name: "Qwen4-35B-A3B",        repo: "jesdga/Qwen4-35B-A3B-Basalt",                 file: "Qwen4-35B-A3B-NVFP4.basalt",            size: 34_384_266_513,  ctx: 1_048_576, note: "recommended · 1M ctx" },
     ModelInfo { id: "qwen4-35b-abl", name: "Qwen4-35B-A3B abliterated", repo: "SC117/Qwen4-35B-A3B-abliterated-Basalt",  file: "Qwen4-35B-A3B-abliterated-NVFP4.basalt", size: 34_384_266_513, ctx: 1_048_576, note: "uncensored · 1M ctx" },
     ModelInfo { id: "qwen38-27b",    name: "Qwen3.8-27B",          repo: "jesdga/Qwen3.8-27B-Basalt",                   file: "Qwen3.8-27B-QUASAR-NVFP4.basalt",      size: 21_149_505_930,  ctx: 262_144,   note: "262K ctx" },
@@ -102,6 +103,7 @@ pub struct Shared {
     pub(crate) settings: Mutex<Settings>,
     pub(crate) basalt_dir: Mutex<Option<PathBuf>>,
     pub(crate) install: Mutex<InstallProgress>,
+    pub(crate) update: Mutex<InstallProgress>,
     pub(crate) cancel: Arc<AtomicBool>,
 }
 
@@ -192,7 +194,7 @@ fn check_gpu() -> (Option<String>, bool) {
     }
 }
 
-fn has_cmd(cmd: &str) -> bool {
+pub(crate) fn has_cmd(cmd: &str) -> bool {
     let mut c = std::process::Command::new("where");
     c.arg(cmd);
     #[cfg(windows)]
@@ -505,6 +507,8 @@ fn get_state(app: AppHandle) -> Value {
         obj.insert("basalt_dir".into(), bd.map(Value::String).unwrap_or(Value::Null));
         let inst = st.install.lock().ok().and_then(|g| serde_json::to_value(&*g).ok());
         obj.insert("install".into(), inst.unwrap_or_else(|| serde_json::to_value(InstallProgress::default()).unwrap()));
+        let upd = st.update.lock().ok().and_then(|g| serde_json::to_value(&*g).ok());
+        obj.insert("update".into(), upd.unwrap_or(Value::Null));
     }
     out
 }
@@ -579,10 +583,42 @@ fn start_install(app: AppHandle, state: tauri::State<'_, Shared>, model: String,
         if g.active {
             return Err("install already running".to_string());
         }
+        if state.update.lock().map(|u| u.active).unwrap_or(false) {
+            return Err("an engine update is running".to_string());
+        }
     }
     let cancel = state.cancel.clone();
     let d = PathBuf::from(dir);
     tauri::async_runtime::spawn(installer::run_install(app, model, d, cancel));
+    Ok(())
+}
+
+/// Installed vs latest Basalt engine version (GitHub releases).
+#[tauri::command]
+async fn check_engine_update(state: tauri::State<'_, Shared>) -> Result<Value, String> {
+    let base = state.basalt_dir.lock().ok().and_then(|g| g.clone())
+        .ok_or_else(|| "Basalt folder not set".to_string())?;
+    Ok(installer::check_update(&base).await)
+}
+
+/// Update the engine to the latest release (side by side, old folder kept for rollback).
+#[tauri::command]
+fn start_engine_update(app: AppHandle, state: tauri::State<'_, Shared>) -> Result<(), String> {
+    let base = state.basalt_dir.lock().ok().and_then(|g| g.clone())
+        .ok_or_else(|| "Basalt folder not set".to_string())?;
+    {
+        let inst = state.install.lock().map_err(|e| e.to_string())?;
+        let mut upd = state.update.lock().map_err(|e| e.to_string())?;
+        if inst.active || upd.active {
+            return Err("an install or update is already running".to_string());
+        }
+        // claim the slot before the task starts, so a double click cannot start two
+        *upd = InstallProgress { active: true, stage: "check".to_string(), ..Default::default() };
+    }
+    let cancel = state.cancel.clone();
+    tauri::async_runtime::spawn(async move {
+        installer::run_update(installer::Sink::Update(app), base, cancel).await;
+    });
     Ok(())
 }
 
@@ -812,8 +848,39 @@ fn start_window_drag(app: AppHandle) -> Result<(), String> {
     }
 }
 
+/// Headless modes (no window, progress on stdout when it is redirected):
+///   basalt-monitor.exe --check-update  [basalt folder]
+///   basalt-monitor.exe --update-engine [basalt folder]
+fn run_cli(args: &[String]) -> Option<i32> {
+    let mode = args.get(1)?.as_str();
+    if mode != "--check-update" && mode != "--update-engine" {
+        return None;
+    }
+    use std::io::Write;
+    let dir = args.get(2).map(PathBuf::from).or_else(|| detect_basalt_dir(&load_settings()));
+    let Some(dir) = dir else {
+        let _ = writeln!(std::io::stdout(), "Basalt folder not found — pass it as the second argument");
+        return Some(2);
+    };
+    let update = mode == "--update-engine";
+    Some(tauri::async_runtime::block_on(async move {
+        if update {
+            let cancel = Arc::new(AtomicBool::new(false));
+            if installer::run_update(installer::Sink::Cli, dir, cancel).await { 0 } else { 1 }
+        } else {
+            let v = installer::check_update(&dir).await;
+            let _ = writeln!(std::io::stdout(), "{v}");
+            if v["error"].is_null() { 0 } else { 1 }
+        }
+    }))
+}
+
 // ============================ main ============================
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = run_cli(&args) {
+        std::process::exit(code);
+    }
     let settings = load_settings();
     let basalt_dir = detect_basalt_dir(&settings);
 
@@ -824,12 +891,14 @@ fn main() {
             settings: Mutex::new(settings),
             basalt_dir: Mutex::new(basalt_dir),
             install: Mutex::new(InstallProgress::default()),
+            update: Mutex::new(InstallProgress::default()),
             cancel: Arc::new(AtomicBool::new(false)),
         })
         .invoke_handler(tauri::generate_handler![
             launch, hide_window, exit_app, get_state, start_window_drag,
             get_setup, get_models, point_to_dir, start_install, cancel_install,
-            install_opencode, open_url, set_lan, get_net_urls, copy_text, load_model
+            install_opencode, open_url, set_lan, get_net_urls, copy_text, load_model,
+            check_engine_update, start_engine_update
         ])
         .setup(|app| {
             let handle = app.handle().clone();

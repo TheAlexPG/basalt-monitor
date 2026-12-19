@@ -370,6 +370,7 @@ function render(p) {
   currentBasaltDir = p.basalt_dir || null;
   if (!currentBasaltDir) showOnboarding(); else hideOnboarding();
   if (p.install) renderInstall(p.install);
+  renderUpdate(p.update);
   renderNet();
   renderModels(p);
   applyStatus();
@@ -428,6 +429,7 @@ function updateLauncherStates() {
   setDis('#lStart', noBasalt || status !== 'off');
   setDis('#lStop', noBasalt || status === 'off');
   setDis('#lBench', noBasalt || status === 'off' || status === 'load');
+  setDis('#lUpdate', noBasalt);
   const viaPs1 = setupInfo ? setupInfo.has_launcher : false;
   if (setupInfo) {
     $('#lStart .f').textContent = viaPs1 ? 'basalt.ps1 start' : 'start_basalt.bat';
@@ -491,6 +493,100 @@ $('#lLan').addEventListener('click', async () => {
     toast(next ? 'LAN ON — Basalt рестартує (host 0.0.0.0)' : 'LAN OFF — Basalt рестартує (host 127.0.0.1)');
   } catch (e) { toast('помилка LAN: ' + e); }
 });
+
+/* ---------- engine update (Basalt release from GitHub) ---------- */
+let engineInfo = null;       // { current, latest, available, error }
+let engineChecking = false;
+let updArmedAt = 0;          // first click arms, a second one within 8 s starts the update
+let lastUpdStage = '';
+let lastEngineDir = null;
+let updErrDismissed = false; // click on the error bar hides it until the next run
+
+function renderEngineBtn() {
+  const b = $('#lUpdate');
+  const e = engineInfo;
+  const cur = (e && e.current) || 'v—';
+  const avail = !!(e && e.available && e.latest);
+  b.classList.toggle('upd', avail);
+  txt('#lUpdF', avail ? `${cur} → ${e.latest}` : cur);
+  b.title = avail
+    ? `Доступний Basalt ${e.latest} (зараз ${cur}) — клік, щоб оновити движок.\nСтара версія лишається поруч, конфіг і моделі не чіпаються.`
+    : e && e.error ? `Не вдалося перевірити оновлення: ${e.error}`
+    : e && e.latest ? `Движок Basalt актуальний (${cur}). Клік — перевірити ще раз.`
+    : 'Оновити движок Basalt до останнього релізу';
+}
+async function checkEngine() {
+  if (engineChecking || !currentBasaltDir) return engineInfo;
+  engineChecking = true;
+  try { engineInfo = await invoke('check_engine_update'); }
+  catch (e) { engineInfo = { current: engineInfo && engineInfo.current, latest: null, available: false, error: String(e) }; }
+  engineChecking = false;
+  renderEngineBtn();
+  return engineInfo;
+}
+function renderUpdate(u) {
+  const bar = $('#updbar');
+  const stage = (u && u.stage) || '';
+  const active = !!(u && u.active);
+  $('#lUpdate').classList.toggle('busy', active);
+  if (currentBasaltDir !== lastEngineDir) {   // folder set / changed: (re)check
+    lastEngineDir = currentBasaltDir;
+    if (currentBasaltDir) checkEngine();
+  }
+  if (stage !== lastUpdStage) {
+    const prev = lastUpdStage;
+    lastUpdStage = stage;
+    updErrDismissed = false;
+    if (stage === 'done' && prev) { toast('✓ ' + u.msg); checkEngine(); }
+    if (stage === 'error' && prev) toast('помилка оновлення движка');
+  }
+  if (active) {
+    bar.style.display = 'flex';
+    bar.classList.remove('err');
+    const fill = $('#updFill');
+    if (u.total > 0) {
+      fill.classList.remove('indet');
+      fill.style.width = clamp(u.downloaded / u.total * 100, 0, 100) + '%';
+    } else {
+      fill.classList.add('indet');
+    }
+    let t = (u.msg || 'Engine update…').toUpperCase();
+    if (u.total > 0) t += ` · ${(u.downloaded / 1e6).toFixed(0)} / ${(u.total / 1e6).toFixed(0)} MB`;
+    txt('#updText', t);
+  } else if (stage === 'error' && !updErrDismissed) {
+    bar.style.display = 'flex';
+    bar.classList.add('err');
+    txt('#updText', '✗ ENGINE UPDATE: ' + (u.error || 'failed'));
+  } else {
+    bar.style.display = 'none';
+  }
+}
+$('#lUpdate').addEventListener('click', async () => {
+  const b = $('#lUpdate');
+  if (b.classList.contains('dis')) return;
+  if (b.classList.contains('busy')) { toast('оновлення движка вже йде…'); return; }
+  const armed = Date.now() - updArmedAt < 8000 && engineInfo && engineInfo.available;
+  if (!armed) {
+    toast('перевіряю останній реліз Basalt…');
+    const e = await checkEngine();
+    if (!e || e.error) { toast('не вдалося перевірити оновлення: ' + ((e && e.error) || '?')); return; }
+    if (!e.available) { toast(`движок актуальний: ${e.current || e.latest}`); return; }
+    updArmedAt = Date.now();
+    toast(`доступний Basalt ${e.latest} (зараз ${e.current || '?'}) — клікни ще раз, щоб оновити`);
+    return;
+  }
+  updArmedAt = 0;
+  try {
+    await invoke('start_engine_update');
+    toast(status === 'off' ? 'оновлюю движок…' : 'оновлюю движок — сервер працює далі, новий стартує після рестарту');
+  } catch (e) { toast('помилка: ' + e); }
+});
+$('#updbar').addEventListener('click', () => {
+  if (!$('#updbar').classList.contains('err')) return;
+  updErrDismissed = true;
+  $('#updbar').style.display = 'none';
+});
+setInterval(checkEngine, 6 * 3600 * 1000);
 
 /* ---------- onboarding ---------- */
 function showOnboarding() {

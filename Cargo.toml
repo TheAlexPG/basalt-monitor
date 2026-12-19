@@ -1,6 +1,6 @@
 [package]
 name = "basalt-monitor"
-version = "0.3.0"
+version = "0.4.0"
 description = "Basalt server monitor — universal thin-client tray app with installer"
 edition = "2021"
 rust-version = "1.77"
@@ -12,7 +12,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls"] }
 tokio = { version = "1", features = ["time", "fs", "io-util"] }
 local-ip-address = "0.6"
 
