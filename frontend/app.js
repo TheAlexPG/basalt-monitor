@@ -394,12 +394,12 @@ setInterval(() => {
 
 /* ---------- toast ---------- */
 let toastTimer = null;
-function toast(msg) {
+function toast(msg, ms) {
   const t = $('#toast');
   t.textContent = msg;
   t.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 3000);
+  toastTimer = setTimeout(() => t.classList.remove('show'), ms || 3000);
 }
 
 /* ---------- onboarding + launcher state ---------- */
@@ -409,7 +409,7 @@ let obVisible = false;
 let obLoaded = false;
 
 const LAUNCH_MSG = {
-  start: 'basalt.ps1 start — вікно сервера відкривається…',
+  start: 'basalt.ps1 start — сервер запускається у фоні…',
   stop: 'basalt.ps1 stop — taskkill /F /T /IM basalt.exe',
   bench: 'basalt.ps1 bench — консоль бенчмарку · результати в bench\\results.json',
   opencode: 'basalt.ps1 opencode — сервер + OpenCode у вікні термінала',
@@ -459,6 +459,17 @@ function updateLauncherStates() {
 }
 
 /* ---------- launcher clicks ---------- */
+/* The server starts in the background and answers after a few seconds: say so right away,
+   and do not let a second click start a second server meanwhile. */
+let starting = false;
+async function startServer(model) {
+  if (starting) { toast('сервер уже запускається…'); return; }
+  starting = true;
+  toast(model ? 'запускаю сервер з ' + model + '…' : launchMsg('start'));
+  try { await invoke('launch', model ? { which: 'start', model } : { which: 'start' }); }
+  catch (e) { toast('помилка запуску: ' + e, 12000); }
+  finally { starting = false; }
+}
 for (const [id, which] of [['#lStart', 'start'], ['#lStop', 'stop'], ['#lBench', 'bench']]) {
   $(id).addEventListener('click', async () => {
     if ($(id).classList.contains('dis')) return;
@@ -468,6 +479,7 @@ for (const [id, which] of [['#lStart', 'start'], ['#lStop', 'stop'], ['#lBench',
       toast('обери модель для запуску ↑');
       return;
     }
+    if (which === 'start') { await startServer(); return; }
     try { await invoke('launch', { which }); toast(launchMsg(which)); }
     catch (e) { toast('помилка запуску: ' + e); }
   });
@@ -734,6 +746,9 @@ function renderNet() {
     `<span class="netchip${u.label === 'TS' ? ' ts' : ''}${lanOn ? '' : ' off'}" data-url="${u.url}" title="${lanOn ? 'Клік — скопіювати ' + u.url : 'LAN вимкнено — увімкни ⇄ LAN, щоб URL працював'}">${u.label} <b>${u.ip}</b> ⧉</span>`
   ).join('');
 }
+$('#logBtn').addEventListener('click', async () => {
+  try { await invoke('open_log'); } catch (e) { toast(String(e)); }
+});
 $('#netRow').addEventListener('click', async (ev) => {
   const chip = ev.target.closest('.netchip');
   if (!chip || !chip.dataset.url) return;
@@ -792,10 +807,7 @@ $('#mChips').addEventListener('click', async (ev) => {
     // offline: start the server with this model as its first (and only) load
     if (!(setupInfo && setupInfo.has_launcher)) { toast('сервер офлайн — спершу Start Basalt'); return; }
     setPickMode(false);
-    try {
-      await invoke('launch', { which: 'start', model: m.name });
-      toast('запускаю сервер з ' + m.name + '…');
-    } catch (e) { toast('помилка запуску: ' + e); }
+    await startServer(m.name);
     return;
   }
   try {

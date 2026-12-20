@@ -40,6 +40,7 @@ pub struct ModelInfo {
 
 pub const MODELS: &[ModelInfo] = &[
     ModelInfo { id: "mistral5-nano", name: "Mistral 5 Nano",       repo: "jesdga/Mistral-5-Nano-Basalt",                file: "Mistral-5-Nano-Preview-MXFP4.basalt", size: 59_214_119_810,  ctx: 1_048_576, note: "95B · ~55 GiB RAM · Basalt 0.9+ · 1M ctx" },
+    ModelInfo { id: "muse-glimmer-15-30b", name: "Muse-Glimmer-1.5-30B", repo: "jesdga/Muse-Glimmer-1.5-Basalt", file: "Muse-Glimmer-1.5-30B-NVFP4.basalt", size: 19_307_681_408, ctx: 262_144, note: "vision · Basalt 0.10+ · 262K ctx" },
     ModelInfo { id: "qwen4-35b",     name: "Qwen4-35B-A3B",        repo: "jesdga/Qwen4-35B-A3B-Basalt",                 file: "Qwen4-35B-A3B-NVFP4.basalt",            size: 34_384_266_513,  ctx: 1_048_576, note: "recommended · 1M ctx" },
     ModelInfo { id: "qwen4-35b-abl", name: "Qwen4-35B-A3B abliterated", repo: "SC117/Qwen4-35B-A3B-abliterated-Basalt",  file: "Qwen4-35B-A3B-abliterated-NVFP4.basalt", size: 34_384_266_513, ctx: 1_048_576, note: "uncensored · 1M ctx" },
     ModelInfo { id: "qwen38-27b",    name: "Qwen3.8-27B",          repo: "jesdga/Qwen3.8-27B-Basalt",                   file: "Qwen3.8-27B-QUASAR-NVFP4.basalt",      size: 21_149_505_930,  ctx: 262_144,   note: "262K ctx" },
@@ -331,8 +332,8 @@ fn run_launcher(base: &Path, which: &str, hidden: bool, extra: &[&str]) -> Resul
             which,
         ]);
         cmd.args(extra);
-        // Visible launches get their own console (the ps1 opens the server window
-        // there too); hidden ones run silently and we wait for the exit code.
+        // Visible launches get their own console (bench, OpenCode); hidden ones run
+        // silently and we wait for the exit code.
         #[cfg(windows)]
         cmd.creation_flags(if hidden { CREATE_NO_WINDOW } else { CREATE_NEW_CONSOLE });
         if hidden {
@@ -340,7 +341,10 @@ fn run_launcher(base: &Path, which: &str, hidden: bool, extra: &[&str]) -> Resul
             let code = out.status.code().unwrap_or(-1);
             // 128 = taskkill "process not found" — fine for stop
             if !out.status.success() && !(which == "stop" && code == 128) {
-                return Err(format!("basalt.ps1 {which} exited with code {code}"));
+                // no window to read it in: pass on what the script printed from "ERROR:" on
+                let text = String::from_utf8_lossy(&out.stdout);
+                let why: String = text.find("ERROR:").map(|i| text[i..].trim().chars().take(600).collect()).unwrap_or_default();
+                return Err(if why.is_empty() { format!("basalt.ps1 {which} exited with code {code}") } else { why });
             }
         } else {
             cmd.spawn().map_err(|e| format!("powershell: {e}"))?;
@@ -355,6 +359,20 @@ fn run_launcher(base: &Path, which: &str, hidden: bool, extra: &[&str]) -> Resul
         _ => (Some("OpenCode"), "opencode_basalt.bat"),
     };
     run_bat(base, title, bat, hidden)
+}
+
+/// Start without a console: needs basalt.ps1 (it puts the server in the background and its
+/// output in basalt-server.log). The classic start_basalt.bat may run the server inline.
+fn start_server(base: &Path, extra: &[&str]) -> Result<(), String> {
+    run_launcher(base, "start", base.join("basalt.ps1").exists(), extra)
+}
+
+fn open_server_log(base: &Path) -> Result<(), String> {
+    let log = base.join("basalt-server.log");
+    if !log.exists() {
+        return Err("логу ще немає — спершу запусти сервер".to_string());
+    }
+    std::process::Command::new("notepad").arg(log).spawn().map(|_| ()).map_err(|e| format!("notepad: {e}"))
 }
 
 fn do_stop(base: PathBuf) {
@@ -657,7 +675,7 @@ fn set_lan(_app: AppHandle, state: tauri::State<'_, Shared>, enabled: bool) -> R
     tauri::async_runtime::spawn_blocking(move || {
         let _ = run_launcher(&b, "stop", true, &[]);
         std::thread::sleep(Duration::from_millis(1200));
-        let _ = run_launcher(&b, "start", false, &[]);
+        let _ = start_server(&b, &[]);
     });
     Ok(if enabled { "lan-on" } else { "lan-off" }.to_string())
 }
@@ -772,19 +790,31 @@ fn install_opencode() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn launch(state: tauri::State<'_, Shared>, which: String, model: Option<String>) -> Result<String, String> {
+async fn launch(state: tauri::State<'_, Shared>, which: String, model: Option<String>) -> Result<String, String> {
     let base = state.basalt_dir.lock().ok().and_then(|g| g.clone())
         .ok_or_else(|| "Basalt folder not set — run Setup first".to_string())?;
     // start with a chosen model: basalt.ps1 starts the server unloaded (--lazy) and
     // loads that model first, instead of the first config entry.
     let model = model.unwrap_or_default();
-    let extra: Vec<&str> = if which == "start" && !model.is_empty() {
-        vec!["--model", model.as_str()]
-    } else {
-        Vec::new()
-    };
-    run_launcher(&base, &which, false, &extra)?;
-    Ok(which)
+    // a hidden start waits for the server to answer: keep that off the UI thread
+    tauri::async_runtime::spawn_blocking(move || {
+        match which.as_str() {
+            "start" if !model.is_empty() => start_server(&base, &["--model", model.as_str()])?,
+            "start" => start_server(&base, &[])?,
+            other => run_launcher(&base, other, other == "stop", &[])?,
+        }
+        Ok(which)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Open the background server's output (basalt-server.log) in Notepad.
+#[tauri::command]
+fn open_log(state: tauri::State<'_, Shared>) -> Result<(), String> {
+    let base = state.basalt_dir.lock().ok().and_then(|g| g.clone())
+        .ok_or_else(|| "Basalt folder not set".to_string())?;
+    open_server_log(&base)
 }
 
 /// Switch the loaded model: POST /v1/load {"model": NAME}; the router swaps engines.
@@ -799,7 +829,9 @@ async fn load_model(state: tauri::State<'_, Shared>, model: String) -> Result<Va
         (h, p, read_api_key(&bd))
     };
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        // the server answers when the weights are in: 20 s for a 34 GB pack, minutes for the largest
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(1800))
         .build()
         .map_err(|e| e.to_string())?;
     let mut req = client
@@ -898,18 +930,20 @@ fn main() {
             launch, hide_window, exit_app, get_state, start_window_drag,
             get_setup, get_models, point_to_dir, start_install, cancel_install,
             install_opencode, open_url, set_lan, get_net_urls, copy_text, load_model,
-            check_engine_update, start_engine_update
+            check_engine_update, start_engine_update, open_log
         ])
         .setup(|app| {
             let handle = app.handle().clone();
 
             let open = MenuItemBuilder::with_id("open", "Відкрити монітор").build(app)?;
             let stop = MenuItemBuilder::with_id("stop", "Стоп Basalt").build(app)?;
+            let log = MenuItemBuilder::with_id("log", "Лог сервера").build(app)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let exit = MenuItemBuilder::with_id("exit", "Вийти").build(app)?;
             let menu = MenuBuilder::new(app)
                 .item(&open)
                 .item(&stop)
+                .item(&log)
                 .item(&sep)
                 .item(&exit)
                 .build()?;
@@ -935,6 +969,12 @@ fn main() {
                         let base = app.state::<Shared>().basalt_dir.lock().ok().and_then(|g| g.clone());
                         if let Some(b) = base {
                             do_stop(b);
+                        }
+                    }
+                    "log" => {
+                        let base = app.state::<Shared>().basalt_dir.lock().ok().and_then(|g| g.clone());
+                        if let Some(b) = base {
+                            let _ = open_server_log(&b);
                         }
                     }
                     "exit" => app.exit(0),

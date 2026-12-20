@@ -17,14 +17,16 @@ tiers and a recent-request table — plus one-click launchers for the server's b
   - expert-cache tier map (VRAM / peer / RAM / SSD) and lookups/s
   - GPU load, VRAM, power, temperature, PCIe, CPU and RAM gauges
 - **System tray** — hexagon icon whose status dot changes colour (green / amber / red).
-  - **Left click**: show / hide the window. **Right click**: menu — *Open · Stop Basalt · Exit*.
+  - **Left click**: show / hide the window. **Right click**: menu — *Open · Stop Basalt · Server log · Exit*.
 - **Batch launchers** (the `.bat` files are never modified, only executed):
-  - `▶ Start`    → `start_basalt.bat` (opens the server window)
+  - `▶ Start`    → `start_basalt.bat` (the server runs in the background, no console window; its output
+    goes to `basalt-server.log` — the `SERVER LOG` chip opens it. `"show_window": true` in
+    `basalt-launch.json` brings the window back)
   - `■ Stop`     → `stop_basalt.bat` (runs hidden — `taskkill`, no "press any key" window)
   - `⚡ Bench`    → `run_bench.bat`
   - `◧ OpenCode` → `opencode_basalt.bat`
 - **Engine update** — the `⟳ Engine` button shows the installed Basalt version and lights up
-  (`v0.7.1 → v0.9.0`) when GitHub has a newer release; two clicks update it (see
+  (`v0.9.0 → v0.10.0`) when GitHub has a newer release; two clicks update it (see
   [Updating the Basalt engine](#updating-the-basalt-engine)).
 - **LAN / remote access** — the `⇄ LAN` button flips `server.host` between `127.0.0.1` and
   `0.0.0.0` and restarts Basalt; footer chips show ready-to-copy **Tailscale / LAN URLs**
@@ -77,7 +79,7 @@ The app is portable (no hard-coded paths). On launch it looks for Basalt next to
     free disk, OpenCode, Node/npm;
   - **"I already have Basalt"** → type the folder path → *Connect* (validates `bin\basalt.exe`,
     generates the missing `.bat` launchers, saves the folder);
-  - **"Or install Basalt + a model"** → pick a model (13 choices, 14 GB – 428 GB, including **Mistral 5 Nano**, which needs Basalt 0.9+), an install
+  - **"Or install Basalt + a model"** → pick a model (14 choices, 14 GB – 428 GB, including **Mistral 5 Nano**, which needs Basalt 0.9+, and **Muse Glimmer 1.5 30B**, which needs Basalt 0.10+), an install
     folder (default `%USERPROFILE%\Basalt`) → *Download & Install*. It fetches the latest Basalt
     release from GitHub, extracts it, downloads the model from Hugging Face with **resume + live
     progress + cancel**, then generates `basalt_config.json` and the `.bat` launchers.

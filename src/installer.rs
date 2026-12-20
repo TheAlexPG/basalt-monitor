@@ -12,7 +12,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const GH_LATEST: &str = "https://api.github.com/repos/jesdga95/basalt/releases/latest";
 /// Used only when the GitHub API cannot be reached during a fresh install.
-const FALLBACK_TAG: &str = "v0.9.0";
+const FALLBACK_TAG: &str = "v0.10.0";
 
 /// Where progress goes: the onboarding installer, the engine updater, or stdout (CLI mode).
 #[derive(Clone)]
@@ -322,11 +322,18 @@ pub fn generate_launcher_pub(dir: &Path, folder: &str) -> Result<(), String> {
 
 fn generate_config(dir: &Path, model_path: &Path, ctx: u64, host: &str, port: u16, alias: &str) -> Result<(), String> {
     let mp = model_path.to_string_lossy().replace('\\', "/");
-    let cfg = json!({
+    let mut cfg = json!({
         "version": 2,
         "models": [ { "alias": alias, "model": mp, "gpu": "0", "max-context": ctx, "kv": "int8" } ],
         "server": { "host": host, "port": port }
     });
+    if alias == "Muse-Glimmer-1.5-30B" {
+        let profile = &mut cfg["models"][0];
+        profile["max-running"] = json!(4);
+        profile["vision"] = json!("dynamic");
+        profile["reasoning-effort"] = json!("medium");
+        profile["fit-max-tokens"] = json!(true);
+    }
     std::fs::write(
         dir.join("basalt_config.json"),
         serde_json::to_string_pretty(&cfg).unwrap_or_default(),
@@ -367,6 +374,7 @@ const PS1_TEMPLATE: &str = r##"# basalt.ps1 - config-driven launcher for the Bas
 #   api_key        { enabled: bool, file: string }   (default: { false, api_key.txt })
 #   extra_args     [string] appended to every serve  (e.g. ["--drafter","mtp"])
 #   title          server window title               (default: Basalt)
+#   show_window    true = server in its own window   (default: false = background, log in basalt-server.log)
 
 [CmdletBinding()]
 param(
@@ -393,6 +401,7 @@ function Read-LaunchConfig {
         api_file      = "api_key.txt"
         extra_args    = @()
         title         = "Basalt"
+        show_window   = $false
     }
     if (Test-Path $launchPath) {
         try {
@@ -400,6 +409,7 @@ function Read-LaunchConfig {
             if ($j.basalt_dir)    { $c.basalt_dir = [string]$j.basalt_dir }
             if ($j.server_config) { $c.server_config = [string]$j.server_config }
             if ($j.title)         { $c.title = [string]$j.title }
+            if ($null -ne $j.show_window) { $c.show_window = [bool]$j.show_window }
             if ($j.extra_args)    { $c.extra_args = @($j.extra_args | ForEach-Object { [string]$_ }) }
             if ($j.api_key) {
                 if ($null -ne $j.api_key.enabled) { $c.api_enabled = [bool]$j.api_key.enabled }
@@ -417,6 +427,9 @@ $basaltDir = Join-Path $root $cfg.basalt_dir
 $exe       = Join-Path $basaltDir "bin\basalt.exe"
 $confPath  = Join-Path $root $cfg.server_config
 $keyFile   = Join-Path $root $cfg.api_file
+$logFile   = Join-Path $root "basalt-server.log"
+# where the server's output is, for messages
+$outputAt  = if ($cfg.show_window) { "the server window" } else { $logFile }
 
 function Get-ServerBase {
     $ip = "127.0.0.1"; $port = 8080
@@ -501,17 +514,22 @@ function Resolve-ModelName {
     return ""
 }
 
-# Wait until the freshly started server answers, then ask it to load $Name.
-function Wait-AndLoadModel {
-    param([string]$Name)
+# Wait until the freshly started server answers; $false when it exits or stays silent.
+function Wait-Server {
+    param($Proc)
     $base = Get-ServerBase
     Write-Host "waiting for the server to come up..."
     for ($i = 0; $i -lt 120; $i++) {
         Start-Sleep -Milliseconds 500
-        if (Get-Health $base) { return (Switch-Model -Name $Name) }
+        if (Get-Health $base) { return $true }
+        if ($Proc -and $Proc.HasExited) {
+            Write-Host "ERROR: the server stopped during startup ($outputAt):"
+            if (Test-Path $logFile) { Get-Content $logFile -Tail 6 -Encoding UTF8 | Write-Host }
+            return $false
+        }
     }
-    Write-Host "ERROR: the server did not answer at $base - see the server window."
-    return 1
+    Write-Host "ERROR: the server did not answer at $base - see $outputAt."
+    return $false
 }
 
 function Start-ServerWindow {
@@ -540,12 +558,25 @@ function Start-ServerWindow {
     if ($UseKey) { $line += " --api-key-file `"$keyFile`"" }
     foreach ($a in $cfg.extra_args) { $line += " `"$a`"" }
     foreach ($a in $Extra)          { $line += " `"$a`"" }
-    # cmd /S /c: the outer quotes added by Start-Process are stripped, the line
-    # runs verbatim in a fresh console; `pause` keeps the window after the server exits.
-    $inner = "title $($cfg.title) & cd /d `"$basaltDir`" & $line & pause"
-    Start-Process -FilePath $env:ComSpec -ArgumentList "/S", "/c", $inner -WorkingDirectory $root
+    # cmd /S /c runs the line verbatim in a console of its own.
+    if ($cfg.show_window) {
+        # `pause` keeps the window after the server exits.
+        $inner = "title $($cfg.title) & cd /d `"$basaltDir`" & $line & pause"
+        $proc = Start-Process -FilePath $env:ComSpec -ArgumentList "/S", "/c", $inner -WorkingDirectory $root -PassThru
+    } else {
+        # No window: the output goes to basalt-server.log (the previous run's is kept as .prev).
+        # A redirected Python stdout takes the ANSI code page and a block buffer: force UTF-8, unbuffered.
+        if (Test-Path $logFile) { Move-Item $logFile "$logFile.prev" -Force -ErrorAction SilentlyContinue }
+        $env:PYTHONIOENCODING = "utf-8"
+        $env:PYTHONUNBUFFERED = "1"
+        $inner = "cd /d `"$basaltDir`" & $line > `"$logFile`" 2>&1"
+        $proc = Start-Process -FilePath $env:ComSpec -ArgumentList "/S", "/c", $inner -WorkingDirectory $root -WindowStyle Hidden -PassThru
+    }
     Write-Host "started: basalt serve (key=$UseKey, config=$($cfg.server_config), model=$Model, extra=$($Extra -join ' '))"
-    if ($Model) { return (Wait-AndLoadModel -Name $Model) }
+    # in its own window without a chosen model there is nothing to wait for
+    if ($cfg.show_window -and -not $Model) { return 0 }
+    if (-not (Wait-Server -Proc $proc)) { return 1 }
+    if ($Model) { return (Switch-Model -Name $Model) }
     return 0
 }
 
@@ -627,7 +658,7 @@ function Switch-Model {
         # when the server says it is loading (or already serving) that model.
         $h = Get-Health $base
         if ($h -and $h.model -eq $Name -and ($h.loading -or $h.loaded)) {
-            Write-Host "loading: $Name (the server keeps going - watch its window)"
+            Write-Host "loading: $Name (the server keeps going - see $outputAt)"
             return 0
         }
         Write-Host "ERROR: load request failed: $_"
@@ -688,7 +719,7 @@ function Start-OpenCode {
     }
     if (-not $loaded) {
         Write-Host ""
-        Write-Host "ERROR: the model did not load in time - see the server window."
+        Write-Host "ERROR: the model did not load in time - see $outputAt."
         return 1
     }
     Write-Host ""
@@ -767,7 +798,7 @@ switch ($cmd) {
         exit $code
     }
     "help" {
-        Get-Content $MyInvocation.MyCommand.Path -TotalCount 33| Write-Host
+        Get-Content $MyInvocation.MyCommand.Path -TotalCount 34 | Write-Host
         exit 0
     }
 }
@@ -781,6 +812,7 @@ fn generate_launcher(dir: &Path, folder: &str, title: &str) -> Result<(), String
         "api_key": { "enabled": false, "file": "api_key.txt" },
         "extra_args": [],
         "title": title,
+        "show_window": false,
     });
     std::fs::write(
         dir.join("basalt-launch.json"),
@@ -791,7 +823,7 @@ fn generate_launcher(dir: &Path, folder: &str, title: &str) -> Result<(), String
 
 /// Thin .bat wrappers: all logic and settings live in basalt.ps1 + basalt-launch.json.
 fn generate_bats(dir: &Path) -> Result<(), String> {
-    let start = "@echo off\r\nrem Thin wrapper - all settings live in basalt-launch.json, logic in basalt.ps1.\r\nrem Starts the Basalt server in its own window; extra flags pass through.\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0basalt.ps1\" start --pick %*\r\nif errorlevel 1 pause\r\n";
+    let start = "@echo off\r\nrem Thin wrapper - all settings live in basalt-launch.json, logic in basalt.ps1.\r\nrem Starts the Basalt server in the background (log: basalt-server.log); extra flags pass through.\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0basalt.ps1\" start --pick %*\r\nif errorlevel 1 pause\r\n";
     let start_key = "@echo off\r\nrem Thin wrapper - same as start_basalt.bat but forces the API key ON for this run.\r\nrem Key lives in api_key.txt (path: api_key.file in basalt-launch.json).\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0basalt.ps1\" start --key --pick %*\r\nif errorlevel 1 pause\r\n";
     let stop = "@echo off\r\nrem Thin wrapper - stop = taskkill /F /T /IM basalt.exe (logic in basalt.ps1).\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0basalt.ps1\" stop\r\nif errorlevel 1 pause\r\n";
     let oc = "@echo off\r\nrem Thin wrapper - starts the server if it is not running yet (settings in basalt-launch.json),\r\nrem waits for the model to load, then opens OpenCode in the folder you run this from (or %1).\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0basalt.ps1\" opencode %*\r\nif errorlevel 1 pause\r\n";
