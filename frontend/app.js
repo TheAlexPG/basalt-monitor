@@ -367,6 +367,7 @@ function render(p) {
     txt('#lLanF', p.server.host || '—');
     $('#lLan').classList.toggle('lanon', p.server.host === '0.0.0.0');
   }
+  renderAutoUnload(p.server);
   currentBasaltDir = p.basalt_dir || null;
   if (!currentBasaltDir) showOnboarding(); else hideOnboarding();
   if (p.install) renderInstall(p.install);
@@ -504,6 +505,44 @@ $('#lLan').addEventListener('click', async () => {
     await invoke('set_lan', { enabled: next });
     toast(next ? 'LAN ON — Basalt рестартує (host 0.0.0.0)' : 'LAN OFF — Basalt рестартує (host 127.0.0.1)');
   } catch (e) { toast('помилка LAN: ' + e); }
+});
+
+/* ---------- auto-unload checkbox (basalt_config.json engine.idle-unload) ---------- */
+let autoUlBusy = false;
+let autoUlHoldUntil = 0;     // keeps the box as clicked until the poll has read the new config
+function renderAutoUnload(server) {
+  if (!server || autoUlBusy || Date.now() < autoUlHoldUntil) return;
+  const secs = server.idle_unload || 0;
+  $('#autoUlBox').checked = secs > 0;
+  $('#autoUl').classList.toggle('on', secs > 0);
+  txt('#autoUlMin', (secs > 0 ? Math.max(1, Math.round(secs / 60)) : 20) + ' хв');
+}
+$('#autoUlBox').addEventListener('change', async () => {
+  const box = $('#autoUlBox');
+  const next = box.checked;
+  autoUlBusy = true;
+  box.disabled = true;
+  $('#autoUl').classList.add('wait');
+  if (status === 'idle') toast('Basalt перезапускається, щоб застосувати…');
+  try {
+    const r = await invoke('set_auto_unload', { enabled: next });
+    const min = (r && r.minutes) || 20;
+    const tail = r && r.restarted
+      ? (r.model ? ' Basalt перезапущено з ' + r.model + '.' : ' Basalt перезапущено без моделі: завантажить її з першим запитом.')
+      : ' Діятиме з наступного старту Basalt.';
+    toast((next
+      ? 'Авто-вивантаження ON: після ' + min + ' хв без запитів модель звільнить відеопам\'ять.'
+      : 'Авто-вивантаження OFF: модель лишається завантаженою.') + tail, 6000);
+    $('#autoUl').classList.toggle('on', next);
+    autoUlHoldUntil = Date.now() + 2500;
+  } catch (e) {
+    box.checked = !next;
+    toast('авто-вивантаження: ' + e, 6000);
+  } finally {
+    autoUlBusy = false;
+    box.disabled = false;
+    $('#autoUl').classList.remove('wait');
+  }
 });
 
 /* ---------- engine update (Basalt release from GitHub) ---------- */
@@ -793,7 +832,9 @@ function renderModels(p) {
     const ctx = (m.live && m.live.meta && m.live.meta.n_ctx) || m.ctx || 0;
     const ctxTxt = ctx >= 1048576 ? (ctx / 1048576) + 'M' : ctx ? Math.round(ctx / 1024) + 'K' : '';
     const tip = [m.file, 'статус: ' + st + (m.exists ? '' : ' · ФАЙЛ ВІДСУТНІЙ'), loaded ? 'ця модель завантажена' : offline ? 'клік — запустити сервер одразу з цією моделлю' : 'клік — завантажити цю модель'].join('\n');
-    return `<span class="mchip${loaded ? ' loaded' : ''}${m.exists ? '' : ' missing'}" data-i="${i}" title="${tip}"><span class="dot ${dot}"></span>${m.name}${ctxTxt ? ` <span class="ctx">${ctxTxt}</span>` : ''}</span>`;
+    const eject = loaded || st === 'asleep'
+      ? `<span class="eject" title="Вивантажити: звільнити відеопам'ять.\nНаступний запит до цієї моделі завантажить її сам.">⏏</span>` : '';
+    return `<span class="mchip${loaded ? ' loaded' : ''}${m.exists ? '' : ' missing'}" data-i="${i}" title="${tip}"><span class="dot ${dot}"></span>${m.name}${ctxTxt ? ` <span class="ctx">${ctxTxt}</span>` : ''}${eject}</span>`;
   }).join('');
 }
 $('#mChips').addEventListener('click', async (ev) => {
@@ -801,6 +842,17 @@ $('#mChips').addEventListener('click', async (ev) => {
   if (!chip || chip.classList.contains('missing')) return;
   const m = currentModels[+chip.dataset.i];
   if (!m) return;
+  if (ev.target.closest('.eject')) {
+    try {
+      toast('вивантажую ' + m.name + '…');
+      const r = await invoke('unload_model', { model: m.name });
+      const st = r && r.status;
+      toast(!st || st === 'unloaded' || st === 'not loaded'
+        ? m.name + ' вивантажено: завантажиться з наступним запитом'
+        : 'сервер відповів: ' + st);
+    } catch (e) { toast('помилка вивантаження: ' + e); }
+    return;
+  }
   const st = m.live ? ((m.live.status && m.live.status.value) || '') : '';
   if (st === 'loaded') { toast('модель уже завантажена: ' + m.name); return; }
   if (status === 'off') {

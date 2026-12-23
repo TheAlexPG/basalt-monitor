@@ -71,6 +71,14 @@ body{background:var(--bg);color:var(--text);font-family:'Rajdhani','Segoe UI',sa
 .mchip.loaded{border-color:var(--accent);color:var(--text);background:rgba(255,171,46,.07)}
 .mchip .ctx{font-size:8.5px;color:var(--muted)}
 .mchip.missing{opacity:.4;cursor:not-allowed}
+.mchip .eject{margin-left:2px;padding:0 1px;font-size:11px;line-height:1;color:var(--muted);transition:.15s}
+.mchip .eject:hover{color:var(--bad)}
+.autoul{margin-left:auto;flex:0 0 auto;display:inline-flex;align-items:center;gap:5px;font-family:'JetBrains Mono',monospace;font-size:9.5px;color:var(--muted);cursor:pointer;white-space:nowrap;user-select:none}
+.autoul input{margin:0;width:11px;height:11px;accent-color:var(--accent);cursor:pointer}
+.autoul b{font-weight:600}
+.autoul.on{color:var(--text)}
+.autoul.on b{color:var(--accent)}
+.autoul.wait{opacity:.5;cursor:progress}
 .mchip.missing:hover{border-color:var(--line2);color:var(--muted)}
 /* Start pressed with several models: the row asks for a choice */
 .modelrow.pick .mcap{color:var(--accent)}

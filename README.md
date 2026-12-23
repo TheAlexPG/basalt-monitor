@@ -31,6 +31,13 @@ tiers and a recent-request table — plus one-click launchers for the server's b
 - **LAN / remote access** — the `⇄ LAN` button flips `server.host` between `127.0.0.1` and
   `0.0.0.0` and restarts Basalt; footer chips show ready-to-copy **Tailscale / LAN URLs**
   (`http://<ip>:8080/v1`).
+- **Free the GPU when you are not using it:**
+  - `⏏` on the loaded model chip unloads it now (`POST /v1/unload`); the server keeps running and
+    the next request to that model loads it again.
+  - The **`авто ⏏ 20 хв`** checkbox next to the chips makes Basalt unload a model by itself after
+    20 minutes without requests (`"engine": {"idle-unload": 1200}` in `basalt_config.json`).
+    The server reads this only at start, so toggling it restarts an idle Basalt with the same model
+    loaded; while a request runs the checkbox refuses and changes nothing.
 - **Model & concurrency insight** — MODALITY / VISION chips (input modalities + vision status),
   a `×N PAR` badge and `SLOT n/total` readout for parallel requests.
 - **Industrial UI** — dark charcoal + amber, hazard stripes, rivets, Chakra Petch / Rajdhani /
@@ -140,6 +147,9 @@ Set concurrency in `basalt_config.json` (`max-running`, e.g. `8`); the monitor t
   While the server is offline a chip click starts it with that model (`basalt.ps1 start --model NAME`:
   the server starts `--lazy` and loads the chosen model first, so there is no load-then-swap wait);
   `▶ Start Basalt` asks for that choice when the config has several models.
+  `⏏` calls `unload_model` → `POST /v1/unload`; the auto-unload checkbox calls `set_auto_unload`,
+  which edits `engine.idle-unload` and restarts the server (`--model NAME`, or `--lazy` when no model
+  was loaded).
 - **Frontend:** plain HTML/CSS/JS (no bundler), embedded into the `.exe`. Talks to Rust through
   `window.__TAURI_INTERNALS__.invoke`. Charts and gauges are drawn on `<canvas>` / SVG.
 

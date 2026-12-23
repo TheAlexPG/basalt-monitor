@@ -1,6 +1,6 @@
 [package]
 name = "basalt-monitor"
-version = "0.5.0"
+version = "0.6.0"
 description = "Basalt server monitor — universal thin-client tray app with installer"
 edition = "2021"
 rust-version = "1.77"

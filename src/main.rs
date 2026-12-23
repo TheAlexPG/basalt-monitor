@@ -203,6 +203,15 @@ pub(crate) fn has_cmd(cmd: &str) -> bool {
     c.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
+/// The address to connect to. A server bound to every interface (LAN on) listens on 0.0.0.0, but on
+/// Windows nothing can connect to 0.0.0.0, so the monitor talks to it over loopback.
+fn connect_host(h: &str) -> &str {
+    match h {
+        "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
+        _ => h,
+    }
+}
+
 fn read_server(base: &Path) -> (String, u16) {
     std::fs::read_to_string(base.join("basalt_config.json"))
         .ok()
@@ -213,6 +222,53 @@ fn read_server(base: &Path) -> (String, u16) {
             (host, port)
         })
         .unwrap_or_else(|| ("127.0.0.1".to_string(), 8080))
+}
+
+/// The auto-unload checkbox: Basalt unloads a model after this long without requests.
+const AUTO_UNLOAD_S: u64 = 20 * 60;
+
+/// `engine.idle-unload` of basalt_config.json in seconds (None when off): the server unloads a
+/// model after that long without requests, and the next request loads it again.
+fn idle_unload_secs(cfg: &Value) -> Option<f64> {
+    let v = cfg.pointer("/engine/idle-unload")?;
+    let s = v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+    (s > 0.0).then_some(s)
+}
+
+/// Turns the server's idle unload on (`Some(seconds)`) or off (`None`) in a parsed
+/// basalt_config.json. Every other setting stays; an `engine` section left empty goes.
+fn set_idle_unload(cfg: &mut Value, secs: Option<u64>) {
+    match secs {
+        Some(s) => {
+            if !cfg.get("engine").is_some_and(Value::is_object) {
+                cfg["engine"] = json!({});
+            }
+            cfg["engine"]["idle-unload"] = json!(s);
+        }
+        None => {
+            let emptied = cfg.get_mut("engine").and_then(Value::as_object_mut).is_some_and(|e| {
+                e.remove("idle-unload");
+                e.is_empty()
+            });
+            if emptied {
+                if let Some(o) = cfg.as_object_mut() {
+                    o.remove("engine");
+                }
+            }
+        }
+    }
+}
+
+fn read_idle_unload(base: &Path) -> Option<f64> {
+    let s = std::fs::read_to_string(base.join("basalt_config.json")).ok()?;
+    idle_unload_secs(&serde_json::from_str(&s).ok()?)
+}
+
+/// The model the last poll saw loaded, by its config name.
+fn loaded_model(snapshot: &Value) -> Option<String> {
+    snapshot.get("config_models")?.as_array()?.iter()
+        .find(|m| m.pointer("/live/status/value").and_then(|x| x.as_str()) == Some("loaded"))
+        .and_then(|m| m.get("name")?.as_str().map(String::from))
 }
 
 /// API key from api_key.txt next to the basalt config (None when absent/empty).
@@ -453,8 +509,9 @@ fn spawn_monitor(app: AppHandle) {
                 Some(d) => read_server(d),
                 None => ("127.0.0.1".to_string(), 8080u16),
             };
-            let metrics_url = format!("http://{host}:{port}/metrics");
-            let health_url = format!("http://{host}:{port}/health");
+            let to = connect_host(&host);
+            let metrics_url = format!("http://{to}:{port}/metrics");
+            let health_url = format!("http://{to}:{port}/health");
 
             let mres = client.get(&metrics_url).send().await;
             let mut metrics: Option<Value> = None;
@@ -472,7 +529,7 @@ fn spawn_monitor(app: AppHandle) {
             }
             let mut api_models: Option<Value> = None;
             {
-                let models_url = format!("http://{host}:{port}/v1/models");
+                let models_url = format!("http://{to}:{port}/v1/models");
                 let mut mreq = client.get(&models_url);
                 if let Some(k) = read_api_key(&bd) {
                     mreq = mreq.header("Authorization", format!("Bearer {k}"));
@@ -493,12 +550,13 @@ fn spawn_monitor(app: AppHandle) {
                 last_status = status.to_string();
                 update_tray(&app, status);
             }
+            let idle_unload = bd.as_deref().and_then(read_idle_unload);
             let payload = json!({
                 "status": status,
                 "data": metrics,
                 "health": health,
                 "config_models": config_models,
-                "server": { "host": host.as_str(), "port": port },
+                "server": { "host": host.as_str(), "port": port, "idle_unload": idle_unload },
             });
             let st = app.state::<Shared>();
             if let Ok(mut g) = st.snapshot.lock() {
@@ -680,6 +738,43 @@ fn set_lan(_app: AppHandle, state: tauri::State<'_, Shared>, enabled: bool) -> R
     Ok(if enabled { "lan-on" } else { "lan-off" }.to_string())
 }
 
+/// The auto-unload checkbox. Sets `engine.idle-unload` in basalt_config.json (20 min) or removes it.
+/// A running server only reads it at start, so an idle one restarts with the model it had loaded
+/// (none loaded: it comes up empty, `--lazy`); a busy one is left alone and nothing changes.
+#[tauri::command]
+async fn set_auto_unload(state: tauri::State<'_, Shared>, enabled: bool) -> Result<Value, String> {
+    let base = state.basalt_dir.lock().ok().and_then(|g| g.clone())
+        .ok_or_else(|| "Basalt folder not set".to_string())?;
+    let snap = state.snapshot.lock().ok().and_then(|g| g.clone()).unwrap_or(Value::Null);
+    let status = snap.get("status").and_then(|x| x.as_str()).unwrap_or("off").to_string();
+    if status == "gen" || status == "load" {
+        return Err("Basalt зараз зайнятий — спробуй, коли допрацює запит".to_string());
+    }
+    let cfg_path = base.join("basalt_config.json");
+    let mut cfg: Value = std::fs::read_to_string(&cfg_path).ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .ok_or_else(|| "cannot read basalt_config.json".to_string())?;
+    set_idle_unload(&mut cfg, enabled.then_some(AUTO_UNLOAD_S));
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+    let restart = status == "idle";
+    let model = loaded_model(&snap);
+    if restart {
+        let m = model.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            run_launcher(&base, "stop", true, &[])?;
+            std::thread::sleep(Duration::from_millis(1200));
+            match &m {
+                Some(name) => start_server(&base, &["--model", name.as_str()]),
+                None => start_server(&base, &["--lazy"]),
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
+    Ok(json!({ "enabled": enabled, "minutes": AUTO_UNLOAD_S / 60, "restarted": restart, "model": model }))
+}
+
 /// One reachable network URL for the Basalt API (Tailscale / LAN / public).
 #[derive(Clone, Serialize)]
 struct NetUrl {
@@ -820,6 +915,23 @@ fn open_log(state: tauri::State<'_, Shared>) -> Result<(), String> {
 /// Switch the loaded model: POST /v1/load {"model": NAME}; the router swaps engines.
 #[tauri::command]
 async fn load_model(state: tauri::State<'_, Shared>, model: String) -> Result<Value, String> {
+    // the server answers when the weights are in: 20 s for a 34 GB pack, minutes for the largest
+    model_control(&state, "/v1/load", model, 1800).await
+}
+
+/// Eject a model: POST /v1/unload {"model": NAME} frees its VRAM. The server stays up with
+/// auto-load on, so the next request that names the model loads it again.
+#[tauri::command]
+async fn unload_model(state: tauri::State<'_, Shared>, model: String) -> Result<Value, String> {
+    model_control(&state, "/v1/unload", model, 120).await
+}
+
+async fn model_control(
+    state: &tauri::State<'_, Shared>,
+    route: &str,
+    model: String,
+    timeout_s: u64,
+) -> Result<Value, String> {
     let (host, port, key) = {
         let bd = state.basalt_dir.lock().ok().and_then(|g| g.clone());
         let (h, p) = match &bd {
@@ -829,13 +941,12 @@ async fn load_model(state: tauri::State<'_, Shared>, model: String) -> Result<Va
         (h, p, read_api_key(&bd))
     };
     let client = reqwest::Client::builder()
-        // the server answers when the weights are in: 20 s for a 34 GB pack, minutes for the largest
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(1800))
+        .timeout(Duration::from_secs(timeout_s))
         .build()
         .map_err(|e| e.to_string())?;
     let mut req = client
-        .post(format!("http://{host}:{port}/v1/load"))
+        .post(format!("http://{}:{port}{route}", connect_host(&host)))
         .json(&json!({ "model": model }));
     if let Some(k) = key {
         req = req.header("Authorization", format!("Bearer {k}"));
@@ -929,7 +1040,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             launch, hide_window, exit_app, get_state, start_window_drag,
             get_setup, get_models, point_to_dir, start_install, cancel_install,
-            install_opencode, open_url, set_lan, get_net_urls, copy_text, load_model,
+            install_opencode, open_url, set_lan, set_auto_unload, get_net_urls, copy_text, load_model, unload_model,
             check_engine_update, start_engine_update, open_log
         ])
         .setup(|app| {
@@ -992,4 +1103,56 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_unload_on_adds_engine_section_and_keeps_the_rest() {
+        let mut cfg = json!({"models": [{"alias": "A"}], "server": {"host": "0.0.0.0", "port": 8080}, "version": 2});
+        set_idle_unload(&mut cfg, Some(1200));
+        assert_eq!(cfg.pointer("/engine/idle-unload"), Some(&json!(1200)));
+        assert_eq!(idle_unload_secs(&cfg), Some(1200.0));
+        assert_eq!(cfg["server"]["host"], json!("0.0.0.0"));
+        assert_eq!(cfg["models"][0]["alias"], json!("A"));
+        assert_eq!(cfg["version"], json!(2));
+    }
+
+    #[test]
+    fn auto_unload_off_removes_only_its_key() {
+        let mut cfg = json!({"engine": {"idle-unload": 1200, "vram-reserve-mib": 500}, "version": 2});
+        set_idle_unload(&mut cfg, None);
+        assert_eq!(cfg["engine"], json!({"vram-reserve-mib": 500}));
+        assert_eq!(idle_unload_secs(&cfg), None);
+    }
+
+    #[test]
+    fn auto_unload_off_drops_an_engine_section_left_empty() {
+        let mut cfg = json!({"engine": {"idle-unload": 1200}, "version": 2});
+        set_idle_unload(&mut cfg, None);
+        assert_eq!(cfg, json!({"version": 2}));
+        // nothing to remove: unchanged
+        set_idle_unload(&mut cfg, None);
+        assert_eq!(cfg, json!({"version": 2}));
+    }
+
+    #[test]
+    fn idle_unload_reads_numbers_and_numeric_strings_only() {
+        assert_eq!(idle_unload_secs(&json!({"engine": {"idle-unload": "600"}})), Some(600.0));
+        assert_eq!(idle_unload_secs(&json!({"engine": {"idle-unload": 0}})), None);
+        assert_eq!(idle_unload_secs(&json!({"engine": {"idle-unload": "off"}})), None);
+        assert_eq!(idle_unload_secs(&json!({"version": 2})), None);
+    }
+
+    #[test]
+    fn loaded_model_comes_from_the_snapshot() {
+        let snap = json!({"config_models": [
+            {"name": "A", "live": {"status": {"value": "unloaded"}}},
+            {"name": "B", "live": {"status": {"value": "loaded"}}},
+        ]});
+        assert_eq!(loaded_model(&snap).as_deref(), Some("B"));
+        assert_eq!(loaded_model(&json!({"config_models": [{"name": "A", "live": null}]})), None);
+    }
 }
